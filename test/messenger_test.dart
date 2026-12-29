@@ -16,12 +16,14 @@ class _App {
   final calls = <(String, J)>[];
   bool remote = false;
   bool dropped = true;
+  List<String>? chatFileActions;
 
   Future<J> call(String op, J args) async {
     calls.add((op, args));
     switch (op) {
       case 'state':
         return {
+          'chatFileActions': ?chatFileActions,
           'devices': [
             {
               'id': self,
@@ -300,6 +302,26 @@ void main() {
       await t.pumpWidget(const SizedBox.shrink());
     });
   }
+
+  testWidgets('macOS host can opt into Finder reveal without enabling drag', (
+    t,
+  ) async {
+    final app = _App('macOS')..chatFileActions = ['reveal'];
+    sample(app, files: true);
+    await _open(t, app, 1120);
+    expect(find.byKey(const ValueKey('chat-drop-zone')), findsNothing);
+    expect(find.bySemanticsLabel('在资源管理器中查看'), findsNothing);
+    await tap(t, find.bySemanticsLabel('在 Finder 中显示'));
+    expect(app.calls.where((c) => c.$1 == 'chatReveal'), hasLength(1));
+    await t.enterText(find.byType(CupertinoTextField).last, '来自 Mac');
+    await t.sendKeyEvent(LogicalKeyboardKey.enter);
+    await t.pumpAndSettle();
+    expect(
+      app.calls.where((c) => c.$1 == 'chatSend').single.$2['text'],
+      '来自 Mac',
+    );
+    await t.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets('Windows copies file drags outside once, even without peers', (
     t,

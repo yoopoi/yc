@@ -28,14 +28,52 @@ class _Operation {
   final stopped = Completer<void>();
   bool cancelled = false;
   StreamIterator<List<int>>? input;
+  Completer<Stream<List<int>>>? _opening;
   void guard() {
     if (cancelled) throw const FormatException('传输已取消');
   }
 
   void cancel() {
     cancelled = true;
+    final pending = _opening;
+    if (pending != null && !pending.isCompleted) {
+      pending.completeError(const FormatException('传输已取消'));
+    }
     input?.cancel().ignore();
   }
+
+  // A range request may still be waiting for HTTP headers when the user
+  // cancels. Release the target now and discard any late response.
+  Future<Stream<List<int>>> open(
+    Future<Stream<List<int>>> Function(int offset) source,
+    int offset,
+  ) async {
+    guard();
+    final pending = _opening = Completer<Stream<List<int>>>();
+    try {
+      unawaited(
+        Future<Stream<List<int>>>.sync(() => source(offset)).then<void>(
+          (stream) {
+            if (pending.isCompleted) {
+              _discardInput(stream).ignore();
+            } else {
+              pending.complete(stream);
+            }
+          },
+          onError: (Object error, StackTrace trace) {
+            if (!pending.isCompleted) pending.completeError(error, trace);
+          },
+        ),
+      );
+      return await pending.future;
+    } finally {
+      _opening = null;
+    }
+  }
+}
+
+Future<void> _discardInput(Stream<List<int>> stream) async {
+  await stream.listen(null, onError: (Object _) {}).cancel();
 }
 
 Future<FileSystemEntityType> _entry(String path) =>
@@ -51,11 +89,12 @@ Future<bool> _plainFile(File file) async {
 }
 
 class _Work {
-  _Work(this.folder, this.target, this.op, this.onChange);
+  _Work(this.folder, this.target, this.op, this.onChange, [this.onResumeScan]);
   final Directory folder;
   final String target;
   final _Operation op;
   final void Function()? onChange;
+  final void Function(int bytesRead, Duration elapsed)? onResumeScan;
   File file(String name) => File(p.join(folder.path, name));
 }
 
@@ -87,6 +126,14 @@ extension ResumeStorage on Share {
     return folder;
   }
 
+  Future<String> _resolveTarget(
+    Directory dir,
+    String path,
+    bool staged,
+  ) async => staged
+      ? Share(await _privateDirectory(dir, 'payload')).resolve(path)
+      : resolve(path);
+
   Future<T> _withTarget<T>(
     String path,
     String owner,
@@ -108,13 +155,13 @@ extension ResumeStorage on Share {
     String? acquired;
     try {
       final dir = await _staging(key.$2, create: true);
-      final target = staged
-          ? await Share(await _privateDirectory(dir, 'payload')).resolve(path)
-          : await resolve(path);
+      final target = await _resolveTarget(dir, path, staged);
       if (!Share._inFlight.add(target.toLowerCase())) throw const ResumeBusy();
       acquired = target.toLowerCase();
       op.guard();
-      return await action(_Work(dir, target, op, staged ? null : _onChange));
+      return await action(
+        _Work(dir, target, op, staged ? null : _onChange, onResumeScan),
+      );
     } finally {
       if (commit) batch.committing = false;
       if (acquired != null) Share._inFlight.remove(acquired);
@@ -162,6 +209,51 @@ extension ResumeStorage on Share {
     }
     if (offset != previous.offset) throw const FormatException('续传起点不一致，请重新查询');
     await file.append(offset, bytes, progress);
+  }, staged: staged);
+
+  /// Negotiate a ranged read and append under a single target reservation.
+  /// No verified offset survives this operation. A retry, even in the same
+  /// process, must verify the durable checkpoint journal again.
+  Future<ResumePosition> receiveResumable(
+    String path,
+    String owner,
+    String transfer,
+    int length,
+    int time,
+    Future<Stream<List<int>>> Function(int offset) source, {
+    required String digest,
+    bool staged = false,
+    void Function(int absoluteBytes)? progress,
+  }) => _withTarget(path, owner, transfer, (work) async {
+    final file = _Partial(work, path, length, time, digest);
+    final position = await file.recover();
+    work.op.guard();
+    if (position.complete) return position;
+    final input = await work.op.open(source, position.offset);
+    var consumed = false;
+    try {
+      work.op.guard();
+      // External writers do not participate in _inFlight. Re-resolve both
+      // directories after obtaining the stream, and still hash all bytes on
+      // disk before the exclusive, no-replace publish.
+      final dir = await _staging(p.basename(work.folder.path), create: false);
+      if (!p.equals(dir.path, work.folder.path) ||
+          !p.equals(await _resolveTarget(dir, path, staged), work.target) ||
+          await _entry(work.target) != FileSystemEntityType.notFound) {
+        throw const FormatException('接收目录或文件已变化');
+      }
+      await file.append(
+        position.offset,
+        input,
+        progress,
+        onListen: () => consumed = true,
+      );
+      return position;
+    } finally {
+      if (!consumed) {
+        await _discardInput(input).catchError((Object _) {});
+      }
+    }
   }, staged: staged);
 
   Future<void> resumeDirectory(
@@ -245,7 +337,11 @@ class _Hash implements Sink<Digest> {
 // A checkpoint is an 8-byte cumulative offset plus a 32-byte SHA-256 of this
 // block. Only flushed bytes are indexed. A short final record, modified block,
 // or unexpected bytes past the last checkpoint never extend a resume offset.
-({int offset, int records}) _verifyBlocks(String part, String log, int length) {
+({int offset, int records, int bytes}) _verifyBlocks(
+  String part,
+  String log,
+  int length,
+) {
   final data = File(part).openSync();
   try {
     final journal = File(log).openSync();
@@ -277,7 +373,7 @@ class _Hash implements Sink<Digest> {
         records++;
         if (end == length) break;
       }
-      return (offset: offset, records: records);
+      return (offset: offset, records: records, bytes: data.positionSync());
     } finally {
       journal.closeSync();
     }
@@ -286,7 +382,7 @@ class _Hash implements Sink<Digest> {
   }
 }
 
-Future<({int offset, int records})> _verified(
+Future<({int offset, int records, int bytes})> _verified(
   String file,
   String log,
   int length,
@@ -316,6 +412,14 @@ class _Partial {
   final String? digest;
   late final File partial, log;
 
+  Future<({int offset, int records, int bytes})> _scan(File data) async {
+    final observer = work.onResumeScan;
+    final timer = observer == null ? null : (Stopwatch()..start());
+    final scan = await _verified(data.path, log.path, length);
+    observer?.call(scan.bytes, timer!.elapsed);
+    return scan;
+  }
+
   Future<ResumePosition> recover() async {
     final target = File(work.target);
     final hasPartial = await _plainFile(partial);
@@ -326,7 +430,7 @@ class _Partial {
           hasLog &&
           !hasPartial &&
           await target.length() == length) {
-        final verified = await _verified(target.path, log.path, length);
+        final verified = await _scan(target);
         if (verified.records > 0 &&
             verified.offset == length &&
             (digest == null || await fileSha256(target.path) == digest)) {
@@ -340,7 +444,7 @@ class _Partial {
       if (hasLog) await log.delete();
       return (offset: 0, complete: false);
     }
-    final checked = await _verified(partial.path, log.path, length);
+    final checked = await _scan(partial);
     work.op.guard();
     await _trim(partial, checked.offset);
     await _trim(log, checked.records * _recordSize);
@@ -366,8 +470,9 @@ class _Partial {
   Future<void> append(
     int offset,
     Stream<List<int>> bytes,
-    void Function(int)? progress,
-  ) async {
+    void Function(int)? progress, {
+    void Function()? onListen,
+  }) async {
     work.op.guard();
     if (!await _plainFile(partial)) await partial.create(exclusive: true);
     if (!await _plainFile(log)) await log.create(exclusive: true);
@@ -391,6 +496,7 @@ class _Partial {
 
         work.op.guard();
         final input = work.op.input = StreamIterator(bytes);
+        onListen?.call();
         try {
           while (await input.moveNext()) {
             work.op.guard();

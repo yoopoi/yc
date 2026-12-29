@@ -228,9 +228,26 @@ void main() {
       );
       await b.start();
       expect((await b.task())['key'], key);
+      final scans = <int>[];
+      var verification = Duration.zero;
+      b.desk.share = Share(
+        b.root,
+        onResumeScan: (bytes, elapsed) {
+          scans.add(bytes);
+          verification += elapsed;
+        },
+      );
+      final resume = Stopwatch()..start();
       await b.desk.call('network');
       a.desk.notice(b.desk.hello, '127.0.0.1');
       await _end(b);
+      resume.stop();
+      expect(scans, [512 * 1024]);
+      stdout.writeln(
+        'TLS download after restart, one ${scans.single}-byte scan '
+        'in ${verification.inMicroseconds} us, '
+        'from network switch to delivery ${resume.elapsedMilliseconds} ms',
+      );
       await _until(
         () async => (await a.records()).every((t) => t['state'] == 'complete'),
       );

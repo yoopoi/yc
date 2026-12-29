@@ -16,7 +16,7 @@ extension _Dashboard on _Workspace {
     final num? total = stats['total'], free = stats['free'];
     final hasDisk =
         d['online'] == true && total != null && total > 0 && free != null;
-    final phone = d['platform'] == 'Android';
+    final phone = isMobilePlatform(d['platform']);
     final fg = paperMode ? ink : onAccent;
     return LayoutBuilder(
       builder: (context, boxSize) {
@@ -246,7 +246,7 @@ extension _Dashboard on _Workspace {
     final paired = peer['paired'] == true, live = peer['online'] == true;
     final status = paired ? label(peer) : '待配对';
     final canBrowse = paired && live;
-    final phone = peer['platform'] == 'Android';
+    final phone = isMobilePlatform(peer['platform']);
     Widget link(
       IconData icon,
       String title,
@@ -552,12 +552,7 @@ extension _Dashboard on _Workspace {
         if (peers.isEmpty && query.isNotEmpty)
           _prompt(I.search, '没有匹配的设备', '试试设备名称或系统类型', null)
         else if (peers.isEmpty && warning == null)
-          _prompt(
-            I.radar,
-            '发现附近设备',
-            '在另一台设备上打开 硬传，或输入 IP 地址连接。',
-            addDevice,
-          )
+          _prompt(I.radar, '发现附近设备', '在另一台设备上打开 硬传，或输入 IP 地址连接。', addDevice)
         else if (peers.isNotEmpty)
           LayoutBuilder(
             builder: (c, b) {

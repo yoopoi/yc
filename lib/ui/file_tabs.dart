@@ -267,7 +267,7 @@ extension _DesktopTabs on _Workspace {
 
   Widget _deviceRail(J d) {
     final name = d['name'] + _suffix(d);
-    final icon = d['platform'] == 'Android' ? I.smartphone : I.monitor;
+    final icon = isMobilePlatform(d['platform']) ? I.smartphone : I.monitor;
     // A nearby device is only a pairing action, including in the file manager.
     // It must never become a tab, a drag target or a middle-click shortcut.
     if (d['paired'] != true) {
@@ -346,7 +346,7 @@ extension _DesktopTabs on _Workspace {
           ),
           for (final d in pairedDevices)
             tile(
-              d['platform'] == 'Android' ? I.smartphone : I.monitor,
+              isMobilePlatform(d['platform']) ? I.smartphone : I.monitor,
               d['name'] + _suffix(d),
               d['online'] == true
                   ? (d['stats']?['writable'] == true ? '可读写' : '只读')
@@ -413,7 +413,7 @@ extension _DesktopTabs on _Workspace {
     final readOnly = remote && owner?['stats']?['writable'] != true;
     final muted = offline ? red : sub;
     final icon = atRoot
-        ? (owner?['platform'] == 'Android' ? I.smartphone : I.monitor)
+        ? (isMobilePlatform(owner?['platform']) ? I.smartphone : I.monitor)
         : I.folderClosed;
     final hint = atRoot ? '$name / 共享目录' : '$name / $path';
     return Padding(

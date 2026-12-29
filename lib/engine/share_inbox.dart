@@ -4,6 +4,8 @@ part of 'desk.dart';
 // an absolute filename from the UI or let another peer list the inbox.
 final _inboxId = RegExp(r'^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$');
 final _offerPath = RegExp(r'^SyncDeskSend-([a-f0-9]{64})/');
+const _stagedShares = 'stagedChatShares';
+final _sharePartial = RegExp(r'^\.syncdesk-[a-f0-9]{64}\.part$');
 
 extension _ShareInbox on Desk {
   Json get _claimedShares => settings['sharedOrigins'] ??= <String, dynamic>{};
@@ -63,10 +65,14 @@ extension _ShareInbox on Desk {
   }
 
   Future<File> _sharedCopy(String ref, String name) async {
-    if (!_inboxId.hasMatch(ref) || _sharedInbox == null) {
+    final inbox = _sharedInbox;
+    if (!_inboxId.hasMatch(ref) ||
+        inbox == null ||
+        await FileSystemEntity.type(inbox.root.path, followLinks: false) !=
+            FileSystemEntityType.directory) {
       throw const FormatException('分享来源不可用');
     }
-    return File(await _sharedInbox!.resolve(joinPath(ref, name)));
+    return File(await inbox.resolve(joinPath(ref, name)));
   }
 
   // Each recipient sees a distinct protocol path bound to one live offer.
@@ -179,6 +185,127 @@ extension _ShareInbox on Desk {
     _saveSoon();
   }
 
+  // Reserve only fresh, private token directories. Persist relative IDs
+  // before moving private copies so an interrupted batch can be restored
+  // without another read grant from the originating application.
+  Future<Json> _reserveShares(List<Json> items) async {
+    await _recoverStagedShares();
+    if (settings.containsKey(_stagedShares)) {
+      throw const FormatException('上次分享尚未清理，请检查存储空间后重试');
+    }
+    final reservations = <String, dynamic>{};
+    for (final item in items) {
+      final token = randomKey();
+      final path = await _chatFiles.resolve('$id/$token');
+      if (await FileSystemEntity.type(path, followLinks: false) !=
+          FileSystemEntityType.notFound) {
+        throw const FormatException('附件目录已存在，请重试');
+      }
+      item['localAttachment'] = token;
+      reservations[token] = {
+        'ref': item['path'],
+        'name': item['name'],
+        'size': item['size'],
+        'time': item['time'],
+      };
+    }
+    settings[_stagedShares] = reservations;
+    try {
+      await persist();
+    } catch (_) {
+      settings.remove(_stagedShares);
+      rethrow;
+    }
+    return reservations;
+  }
+
+  // Only uncommitted imports have this journal. The same atomic settings
+  // write that commits the queue and pending SQLite rows removes it.
+  Future<void> _recoverStagedShares() async {
+    final pending = settings[_stagedShares];
+    if (pending is! Json || _sharedInbox == null || _chats == null) return;
+    for (final token in pending.keys.toList()) {
+      final entry = pending[token];
+      try {
+        if (!validId(token) ||
+            entry is! Json ||
+            entry['ref'] is! String ||
+            !_inboxId.hasMatch(entry['ref']) ||
+            entry['name'] is! String ||
+            _claimedShares.containsKey(entry['ref']) ||
+            _store.get(token, id) != null) {
+          pending.remove(token);
+          continue;
+        }
+        final name = checkedName(entry['name']);
+        final file = File(await _chatFiles.resolve('$id/$token/$name'));
+        if (await file.parent.exists()) {
+          final source = await _sharedCopy(entry['ref'], name);
+          if (!await source.exists()) {
+            // A same-volume move completed before the queue was committed.
+            // Android may already have collected the empty UUID directory.
+            if (!await file.exists()) continue;
+            await source.parent.create();
+            await movePrivateFile(file, await _sharedCopy(entry['ref'], name));
+          } else if (await file.exists()) {
+            // A cross-volume copy completed. Only discard it if the original
+            // private inbox entry is still intact.
+            final stat = await source.stat();
+            if (stat.size != entry['size'] ||
+                stat.modified.millisecondsSinceEpoch != entry['time']) {
+              continue;
+            }
+            await file.delete();
+          }
+          // A cross-volume fallback can have died inside Share.write.
+          await for (final child in file.parent.list(followLinks: false)) {
+            if (child is File &&
+                _sharePartial.hasMatch(p.basename(child.path))) {
+              await child.delete();
+            }
+          }
+          await file.parent.delete();
+        }
+        pending.remove(token);
+      } on FileSystemException {
+        // Retry after the next launch or before a new batch.
+      } on FormatException {
+        // Never follow a replaced directory or discard a pending recovery.
+      }
+    }
+    if (pending.isEmpty) settings.remove(_stagedShares);
+    _saveSoon();
+  }
+
+  Future<void> _stageInboxCopy(
+    Json item,
+    File source,
+    String relative,
+    File destination,
+  ) async {
+    // Android can prohibit hard links even within app-private storage.
+    // The journal makes an exclusive rename reversible until queue commit.
+    var moved = false;
+    try {
+      await movePrivateFile(source, destination);
+      moved = true;
+    } on FileSystemException {
+      try {
+        await _chatFiles.write(relative, source.openRead(), item['size']);
+      } on FileSystemException {
+        throw const FormatException('当前存储需要复制分享文件，请检查剩余空间和访问权限后重试');
+      }
+    }
+    final stat = await (moved ? destination : source).stat();
+    if (stat.type != FileSystemEntityType.file ||
+        stat.size != item['size'] ||
+        stat.modified.millisecondsSinceEpoch != item['time'] ||
+        await FileSystemEntity.type(destination.path, followLinks: false) !=
+            FileSystemEntityType.file) {
+      throw const FormatException('分享副本已变化，请重新分享');
+    }
+  }
+
   Future<Json> _sendToChats(
     List<Json> items,
     Set<String> targets, {
@@ -189,11 +316,13 @@ extension _ShareInbox on Desk {
     final rows = <Json>[];
     final queues = <String, List<Json>>{};
     final copies = <File>[];
+    Json? reservations;
     try {
       // One immutable copy per file, even for mixed local/remote groups.
       // An expired Android grant or deletion of the original conversation
       // must never interrupt delivery or expose a replacement file.
       await _duringTransfer(() async {
+        if (forwarded == null) reservations = await _reserveShares(items);
         for (final item in items) {
           final file = forwarded == null
               ? await _sharedCopy(item['path'], item['name'])
@@ -207,12 +336,17 @@ extension _ShareInbox on Desk {
               throw const FormatException('原附件已更改、移动或删除');
             }
           }
-          final token = randomKey();
+          final String token = item['localAttachment'] ?? randomKey();
           await _fileDirectory(id, token);
           final path = joinPath('$id/$token', item['name']);
           final copy = File(await _chatFiles.resolve(path));
-          await _chatFiles.write(path, file.openRead(), item['size']);
-          copies.add(copy);
+          if (forwarded == null) {
+            await _stageInboxCopy(item, file, path, copy);
+          } else {
+            // A forwarded message remains independently editable/deletable.
+            await _chatFiles.write(path, file.openRead(), item['size']);
+            copies.add(copy);
+          }
           if (forwarded?['digest'] != null &&
               await fileSha256(copy.path) != forwarded?['digest']) {
             throw const FormatException('原附件已更改，无法转发');
@@ -250,6 +384,7 @@ extension _ShareInbox on Desk {
       }
       settings['pendingChatImport'] = rows;
       if (forwarded == null) {
+        settings.remove(_stagedShares);
         for (final item in items) {
           _claimedShares[item['path']] = item['name'];
         }
@@ -260,6 +395,10 @@ extension _ShareInbox on Desk {
       if (forwarded == null) {
         for (final item in items) {
           _claimedShares.remove(item['path']);
+        }
+        if (reservations != null) {
+          settings[_stagedShares] = reservations;
+          await _recoverStagedShares();
         }
       }
       for (final file in copies) {
@@ -300,6 +439,9 @@ extension _ShareInbox on Desk {
 
   Future<void> _releaseCopies() async {
     if (_claimedShares.isEmpty) return;
+    // An unrelated withdrawal may race the queue commit. Until publication
+    // succeeds the journal still owns the entire batch.
+    if (_processingShares && settings['pendingChatImport'] != null) return;
     final done = _claimedShares.keys.toSet();
     for (final task in _tasks.where(_activeTask)) {
       // Pre-chat jobs still read directly from the original private inbox.

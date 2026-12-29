@@ -16,7 +16,7 @@ int _serial = 0;
 
 // Never send absolute paths through the view. Only the local engine can
 // redeem a short-lived capability, and it validates the files again at use.
-List<String> claimWindowsDrop(String token) {
+List<String> claimDesktopDrop(String token) {
   final ticket = _tickets.remove(token);
   if (ticket == null || !DateTime.now().isBefore(ticket.expires)) {
     throw const FormatException('拖入已失效，请重新拖入');
@@ -40,7 +40,8 @@ String _ticket(List<String> paths) {
 
 void Function() listenDrops(void Function(String) receive) {
   if (kDebugMode) debugDrop = receive;
-  if (Platform.isWindows) {
+  final desktop = Platform.isWindows || Platform.isMacOS || Platform.isLinux;
+  if (desktop) {
     _channel.setMethodCallHandler((call) async {
       if (call.method == 'leave') {
         receive('{"kind":"leave"}');
@@ -69,7 +70,7 @@ void Function() listenDrops(void Function(String) receive) {
   }
   return () {
     if (kDebugMode && debugDrop == receive) debugDrop = null;
-    if (Platform.isWindows) {
+    if (desktop) {
       _channel.setMethodCallHandler(null);
       _tickets.clear();
     }

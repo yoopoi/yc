@@ -106,34 +106,40 @@ extension _Chat on Desk {
     'read': true,
   };
 
-  void _flushTexts() {
+  void _resetTextRetry(String peer) {
+    _chatRetries.remove(peer)?.cancel();
+    _chatDelays.remove(peer);
+  }
+
+  void _pauseTextQueue() {
+    for (final timer in _chatRetries.values) {
+      timer.cancel();
+    }
+    _chatRetries.clear();
+    _chatDelays.clear();
+  }
+
+  // A status transition, a new message or the preceding attachment wakes one
+  // recipient. Offline queues need no timer. Temporary errors while still
+  // connected use one bounded backoff timer per recipient.
+  void _flushTexts([String? only]) {
     if (!active || _stopping || _chats == null) return;
-    final pending = _store.pending();
-    if (pending.isEmpty) {
-      _chatRetry?.cancel();
-      return;
-    }
-    if (_chatRetry?.isActive != true) {
-      _chatRetry = Timer.periodic(
-        const Duration(seconds: 2),
-        (_) => _flushTexts(),
-      );
-    }
-    // Only one writer per conversation. A disconnected recipient does not
-    // hold up a different conversation or change message order.
-    final seen = {..._sendingText};
-    for (final row in pending) {
-      final String peer = row['peer'];
-      if (seen.add(peer) &&
-          peers[peer]?['online'] == true &&
-          !_waitingForForward(row)) {
-        _sendingText.add(peer);
-        unawaited(_pushText(peer, row));
+    for (final peer in only == null ? trusted.keys.toList() : [only]) {
+      if (_sendingText.contains(peer) ||
+          _chatRetries.containsKey(peer) ||
+          !trusted.containsKey(peer) ||
+          peers[peer]?['online'] != true) {
+        continue;
       }
+      final row = _store.nextText(peer);
+      if (row == null || _waitingForForward(row)) continue;
+      _sendingText.add(peer);
+      unawaited(_pushText(peer, row));
     }
   }
 
   Future<void> _pushText(String peer, Json row) async {
+    final grant = trusted[peer];
     var again = false;
     try {
       await remote(peer, 'chat', {'id': row['id'], 'text': row['text']});
@@ -146,18 +152,25 @@ extension _Chat on Desk {
       }
     } finally {
       _sendingText.remove(peer);
-      if (again) {
+      if (again || !identical(grant, trusted[peer])) {
+        _resetTextRetry(peer);
         if (row['forwarded'] == true) _wakeForward(peer, row['id']);
-        _flushTexts();
+        _flushTexts(peer);
+      } else if (active && !_stopping && peers[peer]?['online'] == true) {
+        final seconds = _chatDelays[peer] ?? 1;
+        _chatDelays[peer] = (seconds * 2).clamp(1, 16);
+        _chatRetries[peer] = Timer(Duration(seconds: seconds), () {
+          _chatRetries.remove(peer);
+          _flushTexts(peer);
+        });
       }
     }
   }
 
   void _forgetChat(String peer) {
     if (_chats == null) return;
-    for (final row in _store.pending().where((r) => r['peer'] == peer)) {
-      _store.update(row['id'], peer, {'state': 'error'});
-    }
+    _resetTextRetry(peer);
+    _store.failPendingTexts(peer);
     for (final o in _offers.where((o) => o['from'] == peer)) {
       _markOffer(o, 'cancelled');
     }
@@ -216,7 +229,7 @@ extension _Chat on Desk {
         t['forwarded'] == true &&
         (!_activeTask(t) || t['sent'] == true || t['accepted'] == true)) {
       _wakeForward(peer, mid);
-      if (_chatRetry?.isActive == true) _flushTexts();
+      _flushTexts(peer);
     }
   }
 
@@ -404,7 +417,9 @@ extension _Chat on Desk {
       for (final sent in rows) {
         if (sent['peer'] != id) previous?[sent['peer']] = sent['id'];
       }
-      _flushTexts();
+      for (final key in targets) {
+        if (key != id) _flushTexts(key);
+      }
       return null;
     }
     // System shares and forwards use the same crash-recovery journal.
@@ -511,7 +526,7 @@ extension _Chat on Desk {
 
   Future<Json> _dropChatFiles(String peer, Json a) async {
     final token = a['token'];
-    if (platform != 'Windows' ||
+    if (!_chatActions.contains(ChatFileAction.drop) ||
         token is! String ||
         !_dropToken.hasMatch(token)) {
       throw const FormatException('拖入凭据无效');
@@ -552,8 +567,8 @@ extension _Chat on Desk {
       };
     }
     if (op == 'chatOpen' || op == 'chatPreview' || op == 'chatReveal') {
-      if (op == 'chatReveal' && platform != 'Windows') {
-        throw const FormatException('仅 Windows 支持在资源管理器中显示附件');
+      if (op == 'chatReveal' && !_chatActions.contains(ChatFileAction.reveal)) {
+        throw const FormatException('此设备不支持在文件管理器中显示附件');
       }
       final token = a['id'];
       if (!validId(token)) throw const FormatException('附件无效');
@@ -589,7 +604,7 @@ extension _Chat on Desk {
         throw const FormatException('只能重试发送失败的文本');
       }
       _store.update(token, peer, {'state': 'sending'});
-      _flushTexts();
+      _flushTexts(peer);
       return {'id': token};
     }
     if (op == 'chatImport') {
@@ -632,7 +647,7 @@ extension _Chat on Desk {
     }
     final row = _outgoingTextRow(peer, _text(a['text']));
     _store.put(row);
-    if (peer != id) _flushTexts();
+    if (peer != id) _flushTexts(peer);
     return {'id': row['id']};
   }
 }

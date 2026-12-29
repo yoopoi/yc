@@ -11,6 +11,7 @@ import 'bridge/android.dart'
     if (dart.library.js_interop) 'bridge/web.dart'
     as api;
 import 'thumbnail_format.dart';
+import 'platforms.dart';
 import 'bridge/drop_stub.dart'
     if (dart.library.js_interop) 'bridge/drop_web.dart';
 import 'terminal/terminal.dart'
@@ -170,6 +171,14 @@ class _Workspace extends State<Workspace> {
   // listing, selection, editing controllers and history.
   _Workspace get _host => widget._owner ?? this;
   bool get chatOnly => widget is _Messenger;
+  bool get _desktop => isDesktopPlatform(me['platform']);
+  bool get _commandPressed => me['platform'] == 'macOS'
+      ? HardwareKeyboard.instance.isMetaPressed
+      : HardwareKeyboard.instance.isControlPressed;
+  bool _hasChatAction(ChatFileAction action) => chatFileActions(
+    me['platform'],
+    state['chatFileActions'],
+  ).contains(action);
   bool get _isRight => widget._owner != null;
   late final _panes = _FilePanes();
   bool _expandSearch = false;

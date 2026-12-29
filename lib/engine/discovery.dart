@@ -1,5 +1,104 @@
 part of 'mesh.dart';
 
+// The discovery port and individual UDP senders can fail independently of
+// the HTTPS listener. Never drop a transfer just to repair discovery.
+extension _DiscoveryRecovery on Mesh {
+  void _resetDiscoveryRetry() {
+    _discoveryRetry?.cancel();
+    _discoveryRetry = null;
+    _discoveryFailures = 0;
+    _discoveryWarning = null;
+  }
+
+  void _retryDiscovery() {
+    if (!active || server == null) return;
+    final channel = _discovery;
+    if (channel == null) {
+      _discoveryWarning = '无法监听 UDP 端口 $discoveryPort，正在重试。仍可通过 IP 地址连接。';
+    } else {
+      final missing = addresses.where((ip) => !channel.senders.containsKey(ip));
+      if (missing.isEmpty) {
+        _resetDiscoveryRetry();
+        return;
+      }
+      _discoveryWarning = '网卡 ${missing.take(3).join('、')} 暂时无法广播，正在重试。';
+    }
+    if (_discoveryRetry != null) return;
+    final delay = min(30, 1 << min(_discoveryFailures++, 5));
+    _discoveryRetry = Timer(Duration(seconds: delay), () {
+      _discoveryRetry = null;
+      if (active && server != null) unawaited(refresh());
+    });
+  }
+
+  void _lostSocket(LanDiscovery source, String? local) {
+    if (source != _discovery) return;
+    if (local == null) {
+      _discovery = null;
+      source.close();
+    }
+    _retryDiscovery();
+  }
+
+  Future<void> _ensureDiscovery(bool Function() current, bool immediate) async {
+    if (_discoveryRetry != null && !immediate) return;
+    _discoveryRetry?.cancel();
+    _discoveryRetry = null;
+    if (_discovery == null) {
+      RawDatagramSocket? receiver;
+      try {
+        receiver = await bindDiscoverySocket(null);
+        if (!current()) return;
+        _discovery = LanDiscovery(
+          receiver: receiver,
+          senders: {},
+          networks: networks.where((c) => addresses.contains(c['ip'])).toList(),
+          hello: () => hello,
+          onPeer: notice,
+          needsLink: (key) =>
+              (trusted.containsKey(key) || _removals.containsKey(key)) &&
+              peers[key]?['online'] != true,
+          linkAddresses: {
+            for (final link in _linkServers.entries)
+              link.key: link.value.address.address,
+          },
+          onReturnPath: (data, ip, local) =>
+              unawaited(_confirmLink(data, ip, local)),
+          allowAddress: _allowedAddress,
+          onSocketLost: _lostSocket,
+          targetPort: testing ? receiver.port : discoveryPort,
+        );
+        receiver = null;
+      } on Exception {
+        if (current()) _retryDiscovery();
+        return;
+      } finally {
+        receiver?.close();
+      }
+    }
+    final channel = _discovery!;
+    channel._ensureLinks(immediate);
+    for (final ip in addresses.toSet()) {
+      if (channel.senders.containsKey(ip)) continue;
+      RawDatagramSocket? sender;
+      try {
+        sender = await bindDiscoverySocket(ip);
+        if (!current() || channel != _discovery) return;
+        sender.broadcastEnabled = true;
+        channel._listen(sender, ip);
+        channel.senders[ip] = sender;
+        sender = null;
+      } on Exception {
+        // Keep healthy senders and their live unicast challenges.
+      } finally {
+        sender?.close();
+      }
+      if (!current() || channel != _discovery) return;
+    }
+    _retryDiscovery();
+  }
+}
+
 /// A gateway may forward broadcasts in just one direction. Send an answer
 /// from the discovery port back to the actual interface and port that asked.
 /// This exchanges public device hints only. Pairing and TLS remain separate.
@@ -14,15 +113,14 @@ class LanDiscovery {
     this.linkAddresses = const {},
     this.onReturnPath,
     this.needsLink,
+    this.onSocketLost,
     this.targetPort = discoveryPort,
   }) {
     _listen(receiver, null);
     for (final entry in senders.entries) {
       _listen(entry.value, entry.key);
     }
-    if (targetPort == discoveryPort && linkAddresses.isNotEmpty) {
-      unawaited(_startLinks());
-    }
+    _ensureLinks(false);
   }
 
   final RawDatagramSocket receiver;
@@ -34,6 +132,7 @@ class LanDiscovery {
   final Map<String, String> linkAddresses;
   final void Function(Json, String, String)? onReturnPath;
   final bool Function(String)? needsLink;
+  final void Function(LanDiscovery, String?)? onSocketLost;
   final int targetPort;
   final _pending = <String, (String, int)>{};
   final _challenges = <String, (String, int)>{};
@@ -41,6 +140,7 @@ class LanDiscovery {
   final _fallbacks = <(String, String), int>{};
   final _answered = <String, int>{};
   final _notified = <(String, String), int>{};
+  final _returnTimers = <Timer>{};
   final _clock = Stopwatch()..start();
   bool _closed = false;
   // Device discovery on the local link only. UDP and HTTPS can use the
@@ -49,6 +149,9 @@ class LanDiscovery {
   RawDatagramSocket? _receiver6;
   final _senders6 = <String, RawDatagramSocket>{};
   final _zones = <int, String>{};
+  bool _startingLinks = false;
+  int _nextLinkTry = 0;
+  int _linkFailures = 0;
 
   static Future<RawDatagramSocket> bindLinkSender(int zone) async {
     if (zone <= 0) throw ArgumentError.value(zone, 'zone');
@@ -65,7 +168,6 @@ class LanDiscovery {
       );
       sender.readEventsEnabled = false;
       sender.writeEventsEnabled = false;
-      sender.listen((_) {}, onError: (_) {});
       return sender;
     } catch (_) {
       sender.close();
@@ -104,7 +206,7 @@ class LanDiscovery {
         !validId(data['id']) ||
         !validId(data['ask']) ||
         data.containsKey('reply') ||
-        !const ['Android', 'Windows'].contains(data['platform']) ||
+        !isSupportedPlatform(data['platform']) ||
         data['id'] == self) {
       return;
     }
@@ -128,25 +230,44 @@ class LanDiscovery {
     }
   }
 
-  Future<void> _startLinks() async {
-    try {
-      final interfaces = await NetworkInterface.list(includeLinkLocal: true);
-      if (_closed) return;
-      final socket = await RawDatagramSocket.bind(
-        InternetAddress.anyIPv6,
-        servicePort,
-      );
-      if (_closed) {
-        socket.close();
-        return;
-      }
-      _receiver6 = socket;
-      socket.listen((event) {
-        if (_closed || event != RawSocketEvent.read) return;
+  bool get _missingLink => linkAddresses.values.any((address) {
+    final zone = int.tryParse(address.split('%').last);
+    return zone != null && zone > 0 && !_zones.containsKey(zone);
+  });
+
+  // IPv6 is optional. Retry only missing multicast memberships on a normal
+  // heartbeat, without waking the device separately or replacing IPv4.
+  void _ensureLinks(bool immediate) {
+    if (_closed ||
+        _startingLinks ||
+        targetPort != discoveryPort ||
+        !immediate && _clock.elapsedMilliseconds < _nextLinkTry ||
+        !_missingLink) {
+      return;
+    }
+    _startingLinks = true;
+    unawaited(_startLinks());
+  }
+
+  void _listen6(RawDatagramSocket socket) {
+    void lost() {
+      if (_receiver6 == socket) _closeLinks();
+    }
+
+    socket.listen(
+      (event) {
+        if (_closed || _receiver6 != socket) return;
+        if (event == RawSocketEvent.closed ||
+            event == RawSocketEvent.readClosed) {
+          lost();
+          return;
+        }
+        if (event != RawSocketEvent.read) return;
         final Datagram? packet;
         try {
           packet = socket.receive();
         } on SocketException {
+          lost();
           return;
         }
         if (packet == null) return;
@@ -166,7 +287,28 @@ class LanDiscovery {
             onReturnPath?.call(data, host, local);
           }
         }
-      }, onError: (_) {});
+      },
+      onError: (_) => lost(),
+      onDone: lost,
+    );
+  }
+
+  Future<void> _startLinks() async {
+    try {
+      final interfaces = await NetworkInterface.list(includeLinkLocal: true);
+      if (_closed) return;
+      final socket =
+          _receiver6 ??
+          await RawDatagramSocket.bind(InternetAddress.anyIPv6, servicePort);
+      if (_closed) {
+        socket.close();
+        return;
+      }
+      if (_receiver6 == null) {
+        _receiver6 = socket;
+        _listen6(socket);
+      }
+      var added = false;
       for (final e in linkAddresses.entries) {
         final zone = int.tryParse(e.value.split('%').last);
         if (zone == null || zone <= 0 || _zones.containsKey(zone)) continue;
@@ -183,10 +325,25 @@ class LanDiscovery {
         RawDatagramSocket? sender;
         try {
           sender = await bindLinkSender(zone);
-          if (_closed) return;
+          if (_closed || _receiver6 != socket) return;
+          final channel = sender;
+          void lost() {
+            if (_closed || _senders6[e.key] != channel) return;
+            _zones.remove(zone);
+            _senders6.remove(e.key);
+            channel.close();
+            try {
+              socket.leaveMulticast(_group, nic);
+            } on Object {
+              // The interface may have just disappeared.
+            }
+          }
+
+          channel.listen((_) {}, onError: (_) => lost(), onDone: lost);
           socket.joinMulticast(_group, nic);
           _zones[zone] = e.key;
-          _senders6[e.key] = sender;
+          _senders6[e.key] = channel;
+          added = true;
           sender = null;
         } on Object {
           // A failing interface must not disable the other adapters.
@@ -194,28 +351,42 @@ class LanDiscovery {
           sender?.close();
         }
       }
-      if (!_closed && _senders6.isNotEmpty) broadcast();
+      if (added && !_closed && _senders6.isNotEmpty) broadcast();
     } on Object {
       // The ordinary IPv4 discovery channel remains usable without multicast.
     } finally {
-      if (_zones.isEmpty) {
-        _receiver6?.close();
-        _receiver6 = null;
+      _startingLinks = false;
+      if (_zones.isEmpty) _closeLinks();
+      if (_missingLink) {
+        final seconds = min(60, 3 << min(_linkFailures++, 5));
+        _nextLinkTry = _clock.elapsedMilliseconds + seconds * 1000;
+      } else {
+        _linkFailures = _nextLinkTry = 0;
       }
+    }
+  }
+
+  void _closeLinks() {
+    final socket = _receiver6;
+    _receiver6 = null;
+    final senders = _senders6.values.toList();
+    _senders6.clear();
+    _zones.clear();
+    socket?.close();
+    for (final channel in senders) {
+      channel.close();
     }
   }
 
   void close() {
     if (_closed) return;
     _closed = true;
-    receiver.close();
-    _receiver6?.close();
-    _receiver6 = null;
-    for (final channel in _senders6.values) {
-      channel.close();
+    for (final timer in _returnTimers) {
+      timer.cancel();
     }
-    _senders6.clear();
-    _zones.clear();
+    _returnTimers.clear();
+    receiver.close();
+    _closeLinks();
     for (final sender in senders.values) {
       sender.close();
     }
@@ -284,7 +455,9 @@ class LanDiscovery {
     final peer = (ip, data['id'] as String);
     if (!_allowOnce(_fallbacks, peer, time, 10000)) return;
     // If our own UDP request was answered, the normal path already works.
-    Timer(const Duration(milliseconds: 450), () {
+    late final Timer timer;
+    timer = Timer(const Duration(milliseconds: 450), () {
+      _returnTimers.remove(timer);
       if (_closed ||
           needsLink?.call(peer.$2) != true &&
               _confirmed.containsKey(peer) &&
@@ -295,68 +468,91 @@ class LanDiscovery {
         if (_sameNetwork(ip, local)) onReturnPath!(data, ip, local);
       }
     });
+    _returnTimers.add(timer);
   }
 
   void _listen(RawDatagramSocket socket, String? local) {
-    socket.listen((event) {
-      if (_closed || event != RawSocketEvent.read) return;
-      try {
-        final packet = socket.receive();
-        if (packet == null || packet.data.length > 1024) return;
-        final ip = packet.address.address;
-        if (!allowAddress(ip)) return;
-        final data = jsonDecode(utf8.decode(packet.data));
-        if (data is! Json ||
-            data['syncdesk'] != 1 ||
-            data['port'] != servicePort ||
-            !validId(data['id']) ||
-            !const ['Android', 'Windows'].contains(data['platform'])) {
+    var failed = false;
+    void lost() {
+      if (_closed || failed || onSocketLost == null) return;
+      failed = true;
+      if (local != null) {
+        if (senders[local] != socket) return;
+        senders.remove(local);
+        _pending.remove(local);
+        socket.close();
+      }
+      onSocketLost!(this, local);
+    }
+
+    socket.listen(
+      (event) {
+        if (event == RawSocketEvent.closed ||
+            event == RawSocketEvent.readClosed) {
+          lost();
           return;
         }
-        final identity = hello();
-        final String key = data['id'];
-        if (key == identity['id']) return;
-        final time = _clock.elapsedMilliseconds;
-        if (local != null) {
-          // Never process requests on an ephemeral socket or reply to replies.
-          final sent = _pending[local];
-          if (packet.port != targetPort ||
-              sent == null ||
-              time - sent.$2 > 5000 ||
-              data['reply'] != sent.$1 ||
-              data.containsKey('ask') ||
-              !_sameNetwork(ip, local)) {
+        if (_closed || event != RawSocketEvent.read) return;
+        try {
+          final packet = socket.receive();
+          if (packet == null || packet.data.length > 1024) return;
+          final ip = packet.address.address;
+          if (!allowAddress(ip)) return;
+          final data = jsonDecode(utf8.decode(packet.data));
+          if (data is! Json ||
+              data['syncdesk'] != 1 ||
+              data['port'] != servicePort ||
+              !validId(data['id']) ||
+              !isSupportedPlatform(data['platform'])) {
             return;
           }
-          _confirmed.removeWhere((_, stamp) => time - stamp >= 12000);
-          if (_confirmed.length < 128) _confirmed[(ip, key)] = time;
-        } else {
-          if (data.containsKey('reply')) return;
-          final ask = data['ask'];
-          if (data.containsKey('ask') && !validId(ask)) return;
-          // Versions through 0.2.7 only listen on the fixed discovery port.
-          final port = ask == null ? targetPort : packet.port;
-          if (port >= 1024 &&
-              _sameNetwork(ip, null) &&
-              _allowOnce(_answered, ip, time, 1500)) {
-            if (ask != null) _scheduleReturn(data, ip, time);
-            final response = utf8.encode(
-              jsonEncode({'syncdesk': 1, ...identity, 'reply': ask ?? true}),
-            );
-            try {
-              receiver.send(response, packet.address, port);
-            } on SocketException {
-              // The original announcement is useful even if the reply failed.
+          final identity = hello();
+          final String key = data['id'];
+          if (key == identity['id']) return;
+          final time = _clock.elapsedMilliseconds;
+          if (local != null) {
+            // Never process requests on an ephemeral socket or reply to replies.
+            final sent = _pending[local];
+            if (packet.port != targetPort ||
+                sent == null ||
+                time - sent.$2 > 5000 ||
+                data['reply'] != sent.$1 ||
+                data.containsKey('ask') ||
+                !_sameNetwork(ip, local)) {
+              return;
+            }
+            _confirmed.removeWhere((_, stamp) => time - stamp >= 12000);
+            if (_confirmed.length < 128) _confirmed[(ip, key)] = time;
+          } else {
+            if (data.containsKey('reply')) return;
+            final ask = data['ask'];
+            if (data.containsKey('ask') && !validId(ask)) return;
+            // Versions through 0.2.7 only listen on the fixed discovery port.
+            final port = ask == null ? targetPort : packet.port;
+            if (port >= 1024 &&
+                _sameNetwork(ip, null) &&
+                _allowOnce(_answered, ip, time, 1500)) {
+              if (ask != null) _scheduleReturn(data, ip, time);
+              final response = utf8.encode(
+                jsonEncode({'syncdesk': 1, ...identity, 'reply': ask ?? true}),
+              );
+              try {
+                receiver.send(response, packet.address, port);
+              } on SocketException {
+                // The original announcement is useful even if the reply failed.
+              }
             }
           }
+          if (_allowOnce(_notified, (ip, key), time, 900)) onPeer(data, ip);
+        } on FormatException {
+          // Ignore malformed UDP traffic.
+        } on SocketException {
+          lost();
         }
-        if (_allowOnce(_notified, (ip, key), time, 900)) onPeer(data, ip);
-      } on FormatException {
-        // Ignore malformed UDP traffic.
-      } on SocketException {
-        // Interface disappeared during a read.
-      }
-    }, onError: (_) {});
+      },
+      onError: (_) => lost(),
+      onDone: lost,
+    );
   }
 
   bool _sameNetwork(String peer, String? local) => networks.any((card) {

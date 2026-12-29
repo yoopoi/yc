@@ -44,6 +44,7 @@ class MainActivity : FlutterActivity() {
     private val bluetooth by lazy { BluetoothLink(this) }
     private val displayMode by lazy { DisplayMode(window) }
     private lateinit var hotSpot: HotspotLink
+    private var networkWatch: NetworkWatch? = null
     private var visible = false
     private var lowPower = false
     private var discoveryLock: WifiManager.MulticastLock? = null
@@ -91,6 +92,8 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         hotSpot = HotspotLink(this, flutterEngine.dartExecutor.binaryMessenger)
+        networkWatch?.close()
+        networkWatch = NetworkWatch(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "syncdesk/native")
             .setMethodCallHandler(::handle)
     }
@@ -98,6 +101,7 @@ class MainActivity : FlutterActivity() {
     override fun onStart() {
         super.onStart()
         visible = true
+        networkWatch?.setVisible(true)
         updateDiscoveryLock()
         operations.execute { shared.cleanExports() }
         bluetooth.foreground()
@@ -105,6 +109,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onStop() {
         visible = false
+        networkWatch?.setVisible(false)
         updateDiscoveryLock()
         bluetooth.background(::hotSpot.isInitialized && hotSpot.pending)
         super.onStop()
@@ -136,6 +141,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        networkWatch?.close()
+        networkWatch = null
         bluetooth.close()
         if (::hotSpot.isInitialized) hotSpot.close()
         explanation?.dismiss()

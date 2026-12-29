@@ -5,7 +5,7 @@ import 'package:path/path.dart' as p;
 
 import '../engine/mesh.dart' show validId;
 import '../engine/storage.dart';
-import 'drop_stub.dart' show claimWindowsDrop;
+import 'drop_stub.dart' show claimDesktopDrop;
 import 'windows_helpers.dart';
 import 'windows_store.dart';
 
@@ -171,6 +171,7 @@ final class WindowsBridge {
         final base = _store.directory.path;
         return {
           'platform': 'Windows',
+          'chatFileActions': ['drop', 'dragOut', 'reveal'],
           'name': Platform.localHostname,
           'root': p.join(downloads, 'SyncDesk'),
           'chatRoot': p.join(base, 'Chats'),
@@ -199,7 +200,7 @@ final class WindowsBridge {
           args['eink'] == true ? 'light' : args['theme'],
         );
       case 'claimDrop':
-        return claimWindowsDrop(args['token']);
+        return claimDesktopDrop(args['token']);
       case 'pickRoot':
         final choice = (await _select('chooseFolder')).firstOrNull;
         if (choice == null) return null;

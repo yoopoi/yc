@@ -263,7 +263,9 @@ extension _Chat on _Workspace {
       latest: summaries[here.device],
       split: wide,
     );
-    final panel = me['platform'] == 'Windows' ? _chatDropZone(thread) : thread;
+    final panel = _hasChatAction(ChatFileAction.drop)
+        ? _chatDropZone(thread)
+        : thread;
     if (!wide) return panel;
     return Row(
       children: [
@@ -368,7 +370,7 @@ extension _Chat on _Workspace {
         child: const Icon(I.bookmark, color: onAccent, size: 22),
       );
     }
-    final phone = d['platform'] == 'Android';
+    final phone = isMobilePlatform(d['platform']);
     final tone = phone ? adaptive(0xff5054c6, 0xffbcb1ff) : blue;
     return Stack(
       children: [
@@ -461,7 +463,14 @@ class _ConversationState extends State<_Conversation> {
   _Workspace get host => widget.host;
   String get peer => widget.peer;
   bool get _local => peer == host.me['id'];
-  bool get _windows => host.me['platform'] == 'Windows';
+  bool get _desktop => host._desktop;
+  bool get _dragOut => host._hasChatAction(ChatFileAction.dragOut);
+  bool get _canReveal => host._hasChatAction(ChatFileAction.reveal);
+  String get _revealHint => switch (host.me['platform']) {
+    'Windows' => '在资源管理器中查看',
+    'macOS' => '在 Finder 中显示',
+    _ => '在文件管理器中查看',
+  };
   late final _input = TextEditingController(text: host._chatDrafts[peer]);
   final _focus = FocusNode();
   final _scroll = ScrollController();
@@ -904,9 +913,9 @@ class _ConversationState extends State<_Conversation> {
                     if (!file) option(I.copy, '复制消息', 'copy'),
                     if (_available(m)) option(I.forward, '转发', 'forward'),
                     if (file &&
-                        _windows &&
+                        _canReveal &&
                         (m['mine'] == true || m['state'] == 'complete'))
-                      option(I.folderOpen, '在资源管理器中查看', 'reveal'),
+                      option(I.folderOpen, _revealHint, 'reveal'),
                     if (retry) option(I.refreshCw, '重试发送', 'retry'),
                     line,
                     option(I.trash2, '删除', 'delete'),
@@ -1013,10 +1022,10 @@ class _ConversationState extends State<_Conversation> {
               ),
               if (!_selecting && m['key'] != null && _canCancel(t) && !waiting)
                 host._cancelButton([t], host._chatName(peer)),
-              if (!_selecting && _windows && canOpen)
+              if (!_selecting && _canReveal && canOpen)
                 iconBtn(
                   I.folderOpen,
-                  '在资源管理器中查看',
+                  _revealHint,
                   () => _reveal(m),
                   small: true,
                   c: blue,
@@ -1026,7 +1035,7 @@ class _ConversationState extends State<_Conversation> {
                   I.forward,
                   '转发',
                   () => _forward(m),
-                  small: _windows,
+                  small: _desktop,
                   c: blue,
                 ),
               if (!_selecting && waiting && !busy) ...[
@@ -1034,14 +1043,14 @@ class _ConversationState extends State<_Conversation> {
                   I.x,
                   '拒绝',
                   () => _answer(m, false),
-                  small: _windows,
+                  small: _desktop,
                   c: red,
                 ),
                 iconBtn(
                   I.download,
                   '接收',
                   () => _answer(m, true),
-                  small: _windows,
+                  small: _desktop,
                   c: blue,
                 ),
               ],
@@ -1209,14 +1218,14 @@ class _ConversationState extends State<_Conversation> {
       );
     }
     if (_messages.isEmpty) {
-      if (_local) return _savedEmpty(_windows);
+      if (_local) return _savedEmpty(host._hasChatAction(ChatFileAction.drop));
       return Center(
         child: SingleChildScrollView(
           child: host.empty(
             I.messageCircle,
             '还没有消息',
-            host.me['platform'] == 'Windows'
-                ? '将桌面或资源管理器中的文件拖到这里发送。离线时会等待设备上线。'
+            host._hasChatAction(ChatFileAction.drop)
+                ? '将文件拖到这里发送。离线时会等待设备上线。'
                 : '可以发送文字或文件。离线时会等待设备上线。',
           ),
         ),
@@ -1384,13 +1393,13 @@ class _ConversationState extends State<_Conversation> {
       if (event is KeyDownEvent &&
           !kIsWeb &&
           ((event.logicalKey == LogicalKeyboardKey.keyV &&
-                  HardwareKeyboard.instance.isControlPressed) ||
+                  host._commandPressed) ||
               (event.logicalKey == LogicalKeyboardKey.insert &&
                   HardwareKeyboard.instance.isShiftPressed))) {
         unawaited(_paste());
         return KeyEventResult.handled;
       }
-      if (!_windows ||
+      if (!_desktop ||
           event is! KeyDownEvent ||
           event.logicalKey != LogicalKeyboardKey.enter ||
           HardwareKeyboard.instance.isShiftPressed ||
@@ -1421,7 +1430,7 @@ class _ConversationState extends State<_Conversation> {
           ],
         );
       },
-      contentInsertionConfiguration: !_windows && !kIsWeb
+      contentInsertionConfiguration: !_desktop && !kIsWeb
           ? ContentInsertionConfiguration(
               allowedMimeTypes: const [
                 'image/png',
@@ -1548,7 +1557,7 @@ class _ConversationState extends State<_Conversation> {
                 children: [
                   attach,
                   if (!kIsWeb) paste,
-                  if (_windows && width > 490)
+                  if (_desktop && width > 490)
                     Expanded(
                       child: ValueListenableBuilder(
                         valueListenable: _input,

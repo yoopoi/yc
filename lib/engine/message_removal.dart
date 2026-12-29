@@ -38,11 +38,11 @@ extension _MessageRemoval on Desk {
   }
 
   Future<Json> _dragChatOut(String peer, Json args) async {
-    if (platform != 'Windows' ||
+    if (!_chatActions.contains(ChatFileAction.dragOut) ||
         !_canChatWith(peer) ||
         args['device'] != peer ||
         args.keys.any((k) => k != 'device' && k != 'ids')) {
-      throw const FormatException('仅支持从本机 Windows 会话拖出附件');
+      throw const FormatException('此设备或会话不支持拖出附件');
     }
     final ids = _messageIds(peer, args, singleAllowed: false);
     // Only paths resolved from local SQLite rows can reach OLE. A failed
@@ -96,6 +96,8 @@ extension _MessageRemoval on Desk {
       await persist();
     }
     await _store.eraseMessages(peer, id, ids.toList());
+    // Deleting a predecessor may unblock a later queued text.
+    _flushTexts(peer);
     return {'count': ids.length};
   }
 }

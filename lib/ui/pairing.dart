@@ -232,7 +232,9 @@ extension _Pairing on _Workspace {
               Row(
                 children: [
                   Icon(
-                    peer['platform'] == 'Android' ? I.smartphone : I.monitor,
+                    isMobilePlatform(peer['platform'])
+                        ? I.smartphone
+                        : I.monitor,
                     color: paperMode ? ink : blue,
                     size: 26,
                   ),

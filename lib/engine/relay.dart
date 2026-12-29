@@ -123,7 +123,7 @@ extension _MeshRelay on Mesh {
         if (!validId(key) ||
             key == hub ||
             key == id ||
-            !const ['Android', 'Windows'].contains(raw['platform'])) {
+            !isSupportedPlatform(raw['platform'])) {
           continue;
         }
         allowed.add(key);

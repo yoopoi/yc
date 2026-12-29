@@ -256,7 +256,7 @@ extension _FileDrop on _Workspace {
         here.device.isEmpty ||
         here.device != dest.owner ||
         revision != dest.tab ||
-        me['platform'] != 'Windows' ||
+        !_hasChatAction(ChatFileAction.drop) ||
         (!local && device(dest.owner)?['paired'] != true)) {
       return '会话已改变，请重新拖入';
     }

@@ -148,7 +148,7 @@ extension _ChatSelection on _ConversationState {
     final rows = _selectedRows;
     final one = rows.length == 1 ? rows.single : null;
     final ready = rows.isNotEmpty && rows.every(_available);
-    final exportable = _windows && rows.isNotEmpty && rows.every(_canDragOut);
+    final exportable = _dragOut && rows.isNotEmpty && rows.every(_canDragOut);
     final note = rows.isEmpty
         ? '点按消息进行选择'
         : !ready
@@ -156,7 +156,7 @@ extension _ChatSelection on _ConversationState {
         : exportable
         ? '拖出窗口即可复制文件'
         : _selectionSummary(rows);
-    final quick = (!_windows || !widget.split) && one != null && width >= 300;
+    final quick = (!_desktop || !widget.split) && one != null && width >= 300;
     Widget action(IconData icon, String label, VoidCallback? tap, Color color) {
       // Keep quick actions discoverable on a phone after a long press.
       if (quick) {

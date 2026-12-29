@@ -716,7 +716,7 @@ extension _Explorer on _Workspace {
                             children: [
                               if (i == 0) ...[
                                 Icon(
-                                  selected['platform'] == 'Android'
+                                  isMobilePlatform(selected['platform'])
                                       ? I.smartphone
                                       : I.monitor,
                                   size: 16,
@@ -1459,7 +1459,9 @@ extension _Explorer on _Workspace {
     final all = shown.isNotEmpty && visibleCount == shown.length;
     final desktopCheck = cols.detailed && !grid;
     final compact = room < 350;
-    final detail = selected['platform'] == 'Android' ? I.smartphone : I.monitor;
+    final detail = isMobilePlatform(selected['platform'])
+        ? I.smartphone
+        : I.monitor;
     return Container(
       height: selecting
           ? (hidden > 0 ? (cols.scale * 37 + 8).clamp(56.0, 88.0) : 56)
@@ -2021,7 +2023,7 @@ extension _Explorer on _Workspace {
       child: Row(
         children: [
           Icon(
-            peer?['platform'] == 'Android' ? I.smartphone : I.monitor,
+            isMobilePlatform(peer?['platform']) ? I.smartphone : I.monitor,
             size: 22,
             color: paperMode ? ink : blue,
           ),

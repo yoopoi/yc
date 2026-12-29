@@ -341,7 +341,7 @@ extension _Dialogs on _Workspace {
                 Icon(
                   self
                       ? I.bookmark
-                      : peer['platform'] == 'Windows'
+                      : isDesktopPlatform(peer['platform'])
                       ? I.monitor
                       : I.smartphone,
                   size: 23,
@@ -498,7 +498,7 @@ extension _Dialogs on _Workspace {
               '手动连接局域网或 VPN 中的设备',
               () => Navigator.pop(ctx, 'ip'),
             ),
-            if (!kIsWeb && me['platform'] != 'Windows')
+            if (!kIsWeb && me['platform'] == 'Android')
               tile(
                 I.smartphone,
                 '手机直连',
@@ -1016,9 +1016,9 @@ extension _Dialogs on _Workspace {
               section('获取设备剪贴板'),
               for (final d in sources)
                 tile(
-                  d['platform'] == 'Android' ? I.smartphone : I.monitor,
+                  isMobilePlatform(d['platform']) ? I.smartphone : I.monitor,
                   '${d['name']}${_suffix(d)}',
-                  d['platform'] == 'Android'
+                  isMobilePlatform(d['platform'])
                       ? '复制到本机剪贴板，对方需在前台打开 硬传'
                       : '复制到本机剪贴板',
                   () {

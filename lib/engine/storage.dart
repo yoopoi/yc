@@ -20,6 +20,11 @@ typedef Json = Map<String, dynamic>;
 
 void checkSyncEntry(String path) => _checkDropEntry(path);
 
+// Only for previously resolved paths inside the app's private inbox and
+// attachment store. Use the same exclusive move for staging and rollback.
+Future<void> movePrivateFile(File source, File destination) =>
+    _publish(source.path, destination.path);
+
 Future<String> fileSha256(String absolutePath) => Isolate.run(
   () async =>
       (await sha256.bind(File(absolutePath).openRead()).first).toString(),
@@ -55,9 +60,13 @@ String joinPath(String path, String name) =>
     path.isEmpty ? checkedName(name) : '$path/${checkedName(name)}';
 
 class Share {
-  Share(this.root, {void Function()? onChange}) : _onChange = onChange;
+  Share(this.root, {void Function()? onChange, this.onResumeScan})
+    : _onChange = onChange;
   final Directory root;
   final void Function()? _onChange;
+  // Optional local instrumentation, without file names or content. A scan
+  // measures checkpoint validation only, excluding the final whole-file hash.
+  final void Function(int bytesRead, Duration elapsed)? onResumeScan;
   static final _inFlight = <String>{};
 
   // Protocol paths always use / and are relative to a single explicitly shared tree.

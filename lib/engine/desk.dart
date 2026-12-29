@@ -8,6 +8,7 @@ import 'package:crypto/crypto.dart';
 import 'package:mime/mime.dart';
 import 'package:path/path.dart' as p;
 
+import '../platforms.dart';
 import '../thumbnail_format.dart';
 import '../viewers/documents/preview.dart' show officeCover;
 import 'chat_store.dart';
@@ -86,7 +87,9 @@ class Desk extends Mesh {
   late Share _chatFiles;
   String? _chatRoot;
   final _sendingText = <String>{};
-  Timer? _chatRetry;
+  final _chatRetries = <String, Timer>{};
+  final _chatDelays = <String, int>{};
+  late final Set<ChatFileAction> _chatActions;
   final _notifying = <String>{};
   final _workers = <String, Future<void>>{};
   final _exports = <String, Json>{};
@@ -146,11 +149,12 @@ class Desk extends Mesh {
     }
   }
 
-  Future<void> start({Directory? web}) async {
+  Future<void> start({Directory? web, bool activate = true}) async {
     final info = Json.from(await native('info', {}));
     settings['powerSave'] ??= false;
     settings['eink'] ??= false;
     await initNetwork(info);
+    _chatActions = chatFileActions(platform, info['chatFileActions']);
     await _syncWindow();
     defaultRoot = info['root'];
     share = Share(
@@ -189,16 +193,43 @@ class Desk extends Mesh {
     _loop!.listen((r) => _local(r, web), onError: (_) {});
     _restoreTransfers();
     _restoreChat();
-    await setActive(true);
+    await _recoverStagedShares();
+    if (activate) await setActive(true);
   }
 
+  // Changing the binding temporarily pauses the endpoint. It must never
+  // overwrite a foreground/background transition received during a save.
+  bool _visible = false;
+  bool _targetActive = false;
+  int _activityVersion = 0;
+  int _networkChanges = 0;
+  Future<void> _activity = Future.value();
+  Future<void> _closing = Future.value();
+  Future<void> _networkWrites = Future.value();
+
   @override
-  Future<void> setActive(bool value) async {
+  Future<void> setActive(bool value) {
+    _visible = value;
+    return _applyActivity();
+  }
+
+  Future<void> _applyActivity() {
+    final enable = _visible && !_stopping && _networkChanges == 0;
+    if (enable == _targetActive) return _activity;
+    _targetActive = enable;
+    return _activity = _transition(enable, ++_activityVersion);
+  }
+
+  Future<void> _transition(bool value, int version) async {
     if (!value) {
+      if (!active) {
+        await _closing;
+        return;
+      }
       _directories.clear();
       _suspendSync();
       _generation++;
-      _chatRetry?.cancel();
+      _pauseTextQueue();
       _watch?.cancel();
       _watch = null;
       for (final t in _tasks.where(_activeTask)) {
@@ -206,13 +237,64 @@ class Desk extends Mesh {
           _disconnected(t);
         }
       }
+      // Invalidate pending scans synchronously. A later resume waits only
+      // for socket shutdown, never for a stalled scan of the old network.
+      await (_closing = super.setActive(false));
+      return;
     }
-    await super.setActive(value);
-    if (value && active) {
+    await _closing;
+    if (version != _activityVersion) return;
+    await super.setActive(true);
+    if (version == _activityVersion && active) {
       _watchTransfers();
       _flushTexts();
       _scheduleSync();
     }
+  }
+
+  Future<void> _switchNetwork(Json args) async {
+    final changes = {
+      'bluetooth': args['bluetooth'] == true,
+      'wired': args['wired'] == true,
+      'adapter': args['adapter'],
+    };
+    if (changes['adapter'] != null && changes['adapter'] is! String) {
+      throw const FormatException('无效的网卡');
+    }
+    final previous = _networkWrites;
+    final done = Completer<void>();
+    _networkWrites = done.future;
+    _networkChanges++;
+    try {
+      await _applyActivity();
+      await previous;
+      if (_stopping) return;
+      final old = {
+        for (final key in changes.keys)
+          if (settings.containsKey(key)) key: settings[key],
+      };
+      settings.addAll(changes);
+      try {
+        await persist();
+      } catch (_) {
+        for (final key in changes.keys) {
+          settings.remove(key);
+        }
+        settings.addAll(old);
+        rethrow;
+      }
+      peers.removeWhere((key, _) => !trusted.containsKey(key));
+    } finally {
+      _networkChanges--;
+      done.complete();
+      await _applyActivity();
+    }
+  }
+
+  @override
+  void onPeerOnline(String key) {
+    _resetTextRetry(key);
+    _flushTexts(key);
   }
 
   @override
@@ -246,6 +328,7 @@ class Desk extends Mesh {
     _pendingDrops.clear();
     _saveTimer?.cancel();
     await setActive(false);
+    await _networkWrites;
     await Future.wait([for (final job in _syncJobs.values) ?job.running]);
     _folderStore.close();
     await Future.wait(
@@ -305,7 +388,7 @@ class Desk extends Mesh {
                 : e['paired'] == true
                 ? 4
                 : 8) +
-            (e['platform'] == 'Windows' ? 0 : 1);
+            (isDesktopPlatform(e['platform']) ? 0 : 1);
         return rank(a) != rank(b)
             ? rank(a).compareTo(rank(b))
             : a['id'].compareTo(b['id']);
@@ -335,6 +418,7 @@ class Desk extends Mesh {
       // so the UI can detect newly arrived offers and completed transfers.
       'chats': _chats?.summaries() ?? [],
       'chatRoot': _chatRoot,
+      'chatFileActions': [for (final action in _chatActions) action.name],
       'tasks': _tasks.map(Json.from).toList(),
       if (_exports.isNotEmpty) 'export': _exportProgress,
       'offers': _offers.map(Json.from).toList(),
@@ -806,7 +890,7 @@ class Desk extends Mesh {
         return _displaySettings;
       case 'refresh':
         _lastCacheCheck = _updated = 0;
-        await refresh();
+        await refreshNow();
         if (device != id && trusted.containsKey(device)) {
           unawaited(check(device));
         }
@@ -880,13 +964,7 @@ class Desk extends Mesh {
         await setRelay(a['enabled'] == true);
         break;
       case 'network':
-        await setActive(false);
-        settings['bluetooth'] = a['bluetooth'] == true;
-        settings['wired'] = a['wired'] == true;
-        settings['adapter'] = a['adapter'];
-        peers.removeWhere((key, _) => !trusted.containsKey(key));
-        await persist();
-        await setActive(true);
+        await _switchNetwork(a);
         break;
       case 'root':
         _expireOffers();

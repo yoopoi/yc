@@ -66,7 +66,7 @@ class _MessengerState extends _Workspace {
       return true;
     }
     if (event.logicalKey == LogicalKeyboardKey.keyF &&
-        HardwareKeyboard.instance.isControlPressed &&
+        _commandPressed &&
         (wide || here.device.isEmpty)) {
       searchFocus.requestFocus();
       search.selection = TextSelection(
@@ -197,7 +197,7 @@ extension _MessengerActions on _Workspace {
             ),
           ],
           gap,
-          Center(child: txt('硬传   0.3.7', size: 12, c: sub)),
+          Center(child: txt('硬传   0.3.8', size: 12, c: sub)),
         ],
       ),
       watchDevices: true,
@@ -347,7 +347,7 @@ extension _MessengerActions on _Workspace {
   }
 }
 
-Widget _savedEmpty(bool windows) {
+Widget _savedEmpty(bool canDrop) {
   return Center(
     child: SingleChildScrollView(
       padding: const EdgeInsets.all(23),
@@ -454,7 +454,7 @@ Widget _savedEmpty(bool windows) {
           txt('随手保存', size: 19, bold: true),
           gap,
           Text(
-            windows ? '在下方写点什么，或把文件拖到这里' : '在下方记录文字，或点回形针保存文件',
+            canDrop ? '在下方写点什么，或把文件拖到这里' : '在下方记录文字，或点回形针保存文件',
             textAlign: TextAlign.center,
             style: style(14, sub),
           ),

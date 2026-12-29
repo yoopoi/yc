@@ -75,6 +75,9 @@ class _Node {
   final String name;
   final bool android;
   final Directory root, inbox;
+  Directory get chats => Directory(p.join(root.parent.path, 'Chats'));
+  bool withChats = false;
+  Future<void> Function(Json data)? beforeSave;
   int _sequence = 0;
   String? config;
   late _Client desk;
@@ -97,6 +100,7 @@ class _Node {
           'name': name,
           'platform': android ? 'Android' : 'Windows',
           'root': root.path,
+          if (withChats) 'chatRoot': chats.path,
           if (android) 'sharedInboxRoot': inbox.path,
         };
       case 'sharedInbox':
@@ -121,6 +125,7 @@ class _Node {
       case 'load':
         return config;
       case 'save':
+        if (beforeSave != null) await beforeSave!(jsonDecode(args['data']));
         config = args['data'] as String;
         return null;
       default:
@@ -133,6 +138,15 @@ class _Node {
     desk = _Client(_native);
     await desk.start();
   }
+
+  Future<void> enableChats() async {
+    await desk.stop();
+    withChats = true;
+    await start();
+  }
+
+  File attachment(String token, String name) =>
+      File(p.join(chats.path, 'Files', id, token, name));
 
   Future<void> pair(_Node peer) async {
     desk.notice(peer.desk.hello, '127.0.0.1');
@@ -241,6 +255,120 @@ void main() {
       () async => !await source.exists(),
     );
   });
+
+  test(
+    'chat shares reuse the private inode across offline recipients',
+    () async {
+      await phone.enableChats();
+      final tablet = await create('tablet', android: true);
+      await phone.pair(tablet);
+      await phone.disconnect(tablet);
+      await phone.disconnect(pc);
+      const name = '分享 🚲.bin';
+      final original = await phone.file(name).writeAsString('外部原件');
+      final staged = await phone.stage(name, '已授权导入的内容');
+      final files = await phone.shared(1);
+      File? attachment;
+      phone.beforeSave = (data) async {
+        final rows = data['pendingChatImport'];
+        if (rows == null) return;
+        expect(rows, hasLength(3));
+        final token = rows[0]['localAttachment'] as String;
+        expect(rows.every((row) => row['localAttachment'] == token), isTrue);
+        expect(data.containsKey('stagedChatShares'), isFalse);
+        final reserved = jsonDecode(phone.config!)['stagedChatShares'];
+        expect(reserved[token]['ref'], files.single['path']);
+        expect(jsonEncode(reserved), isNot(contains(jsonEncode(staged.path))));
+        attachment = phone.attachment(token, name);
+        expect(await staged.exists(), isFalse);
+        expect(await attachment!.readAsString(), '已授权导入的内容');
+        expect(
+          await FileSystemEntity.identical(original.path, attachment!.path),
+          isFalse,
+        );
+      };
+      await phone.send(files, [phone, tablet, pc]);
+      phone.beforeSave = null;
+      expect(await staged.exists(), isFalse);
+      expect(await attachment!.readAsString(), '已授权导入的内容');
+      final jobs = await phone.rows();
+      expect(jobs, hasLength(2));
+      await Future.wait([
+        for (final job in jobs) phone.desk.call('cancel', {'key': job['key']}),
+      ]);
+      await phone.enableChats();
+      expect(
+        (await phone.rows()).every((job) => job['state'] == 'cancelled'),
+        isTrue,
+      );
+      final local = await phone.desk.call('chatList', {'device': phone.id});
+      expect(local['messages'], hasLength(1));
+      expect(await attachment!.readAsString(), '已授权导入的内容');
+      expect(await original.readAsString(), '外部原件');
+      await phone.shared(0);
+    },
+  );
+
+  test(
+    'failed publication and a crash before commit leave the inbox retryable',
+    () async {
+      await phone.enableChats();
+      final inputs = [
+        await phone.stage('文档.txt', '第一份'),
+        await phone.stage('文档.txt', '第二份'),
+      ];
+      final selection = await phone.shared(2);
+      late String stagedConfig;
+      phone.beforeSave = (data) async {
+        if (data['pendingChatImport'] == null) return;
+        stagedConfig = phone.config!;
+        throw const FileSystemException('模拟队列保存失败');
+      };
+      await expectLater(
+        phone.send(selection, [phone, pc]),
+        throwsA(isA<FileSystemException>()),
+      );
+      phone.beforeSave = null;
+      expect(await phone.rows(), isEmpty);
+      await phone.shared(2);
+      final snapshot = jsonDecode(stagedConfig) as Json;
+      final reservations = snapshot['stagedChatShares'] as Json;
+      expect(reservations, hasLength(2));
+      await phone.desk.stop();
+      // Simulate a process kill with one moved file and one partial copy.
+      for (final token in reservations.keys) {
+        final entry = reservations[token];
+        final source = inputs.singleWhere(
+          (file) => p.basename(file.parent.path) == entry['ref'],
+        );
+        final target = phone.attachment(token, entry['name']);
+        expect(await target.parent.exists(), isFalse);
+        await target.parent.create(recursive: true);
+        if (token == reservations.keys.first) {
+          await movePrivateFile(source, target);
+          await source.parent.delete(); // The Android inbox collects empty IDs.
+        } else {
+          await File(
+            p.join(target.parent.path, '.syncdesk-${randomKey()}.part'),
+          ).writeAsString('partial');
+        }
+      }
+      phone.config = stagedConfig;
+      await phone.start();
+      for (final token in reservations.keys) {
+        expect(
+          await phone.attachment(token, '文档.txt').parent.exists(),
+          isFalse,
+        );
+      }
+      expect(await inputs.first.readAsString(), '第一份');
+      expect(await inputs.last.readAsString(), '第二份');
+      await phone.send(await phone.shared(2), [phone]);
+      final local = await phone.desk.call('chatList', {'device': phone.id});
+      expect(local['messages'], hasLength(2));
+      await phone.shared(0);
+    },
+  );
 
   test(
     'an unsent share survives a long offline restart and sends once',

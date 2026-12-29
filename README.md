@@ -1,6 +1,16 @@
-# 硬传 0.3.7
+# 硬传 0.3.8
 
 Android 和 Windows 共用 Flutter 聊天界面及 Dart 传输引擎。Windows x64 使用 Flutter 原生窗口、Win32 文件选择和资源管理器拖放。窗口、配对与传输均在本机运行。
+
+## 0.3.8 更新
+
+- Android 在前台监听网络变化。网卡切换后重新检查可用地址，广播端口或某张网卡暂时不可用时自动重试。手动刷新可立即重试，恢复广播时保留可用的数据连接。
+- 聊天附件和普通下载在同一次接收中只读取一次已保存的断点来确定续传位置。每次重连都会重新验证断点，完成后仍校验整个文件的 SHA-256。远程目录上传仍分别校验查询和写入请求。
+- 离线文字按会话排队。设备重新上线并通过身份验证后按顺序发送，临时失败按设备退避重试。未上线的设备不再触发每两秒一次的全队列扫描。
+- Android 系统分享优先将应用内的临时副本直接移动到聊天目录。群发共用一份附件，无法直接移动时回退到复制。入队前异常退出可在启动时恢复待分享文件。来源应用中的原件不受影响。
+- 发现、配对和中继协议已加入 macOS、Linux 和 iOS 的设备标识。可安装的客户端仍为 Android 和 Windows。
+
+查看[验证范围、测量结果和未覆盖场景](docs/verification-0.3.8.md)。
 
 ## 聊天和文件
 
@@ -73,5 +83,7 @@ Android 原生 CAD 运行库需要另行准备，步骤见 [Android CAD 运行�
 ## macOS 开发入口
 
 当前仓库提供 Android 和 Windows 客户端，尚未创建 macOS Runner。聊天界面从 [lib/main.dart](lib/main.dart) 进入，会话和多选逻辑在 [lib/ui](lib/ui)，网络、离线队列和 SQLite 存储在 [lib/engine](lib/engine)。
+
+平台标识和本机文件操作能力统一定义在 [lib/platforms.dart](lib/platforms.dart)。macOS 原生桥的 `info` 应返回 `platform: "macOS"`。在 `chatFileActions` 数组中按实现情况声明 `drop`（接收拖入）、`dragOut`（拖出）和 `reveal`（在 Finder 中显示）。仅本机桥接返回的能力可以启用这些操作。和新平台配对前，请把 Android 和 Windows 端更新至 0.3.8 或更高版本。
 
 接入新平台时，先查看 [lib/bridge/android.dart](lib/bridge/android.dart) 中的引擎初始化、生命周期和系统调用分发。Windows 实现在 [lib/bridge/windows.dart](lib/bridge/windows.dart)。macOS 需要单独实现应用数据目录、身份凭据存储、局域网访问和文件授权，再接入剪贴板、文件预览和 Finder 拖放。Windows 的 OLE 拖出逻辑仅在 Windows 上启用。

@@ -86,10 +86,10 @@ extension _ChatDrag on _ConversationState {
     // OLE consumes the physical mouse-up. Cancel Flutter's avatar and pending
     // contact drop before letting Explorer take over the gesture.
     WidgetsBinding.instance.cancelPointer(pointer);
-    unawaited(_dragToWindows(active));
+    unawaited(_dragToDesktop(active));
   }
 
-  Future<void> _dragToWindows(_DraggedMessage drag) async {
+  Future<void> _dragToDesktop(_DraggedMessage drag) async {
     try {
       final result = await widget.call('chatDragOut', {
         'device': drag.source,
@@ -104,7 +104,7 @@ extension _ChatDrag on _ConversationState {
   Widget _draggableMessage(J row, Widget child) {
     final rows = _selecting ? _selectedRows : [row];
     if (rows.isEmpty) return child;
-    final canExport = _windows && rows.every(_canDragOut);
+    final canExport = _dragOut && rows.every(_canDragOut);
     final canForward =
         (!_local || host.pairedDevices.isNotEmpty) && rows.every(_available);
     if (!canExport && !canForward) return child;
@@ -120,10 +120,10 @@ extension _ChatDrag on _ConversationState {
       allowedButtonsFilter: (buttons) => buttons == kPrimaryButton,
       maxSimultaneousDrags: 1,
       // In a touch conversation vertical movement must keep scrolling.
-      affinity: _windows ? null : Axis.horizontal,
+      affinity: _desktop ? null : Axis.horizontal,
       dragAnchorStrategy: pointerDragAnchorStrategy,
       rootOverlay: true,
-      onDragUpdate: _windows ? _checkDragBoundary : null,
+      onDragUpdate: _dragOut ? _checkDragBoundary : null,
       onDragStarted: () {
         if (!mounted) return;
         _currentDrag = data;
@@ -228,7 +228,7 @@ extension _ChatDrag on _ConversationState {
       ),
       child: child,
     );
-    if (!_windows) return draggable;
+    if (!_dragOut) return draggable;
     return Listener(
       onPointerDown: (e) {
         if (e.buttons != kPrimaryButton || _currentDrag != null) return;

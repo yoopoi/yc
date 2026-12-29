@@ -309,6 +309,195 @@ void main() {
   );
 
   test(
+    'one reservation scans the prefix once and keeps the complete-file check',
+    () async {
+      final data = Uint8List(4 * 1024 * 1024 + 8192);
+      data[0] = 7;
+      data.last = 42;
+      final hash = sha256.convert(data).toString();
+      final prefix = data.length - 2048;
+      final scans = <int>[];
+      var elapsed = Duration.zero;
+      storage = Share(
+        root,
+        onResumeScan: (bytes, duration) {
+          scans.add(bytes);
+          elapsed += duration;
+        },
+      );
+      Future<void> interrupt(String name) async {
+        await expectLater(
+          storage.writeResumable(
+            name,
+            owner,
+            transfer,
+            data.length,
+            44,
+            0,
+            Stream.value(Uint8List.sublistView(data, 0, prefix)),
+            digest: hash,
+          ),
+          throwsFormatException,
+        );
+      }
+
+      // The legacy split API must still distrust the gap between two calls.
+      await interrupt('split.bin');
+      final split = await storage.resumeStatus(
+        'split.bin',
+        owner,
+        transfer,
+        data.length,
+        44,
+        digest: hash,
+      );
+      await storage.writeResumable(
+        'split.bin',
+        owner,
+        transfer,
+        data.length,
+        44,
+        split.offset,
+        Stream.value(Uint8List.sublistView(data, split.offset)),
+        digest: hash,
+      );
+      expect(scans, [prefix, prefix]);
+      final baseline = elapsed;
+      scans.clear();
+      elapsed = Duration.zero;
+
+      await interrupt(path);
+      final offsets = <int>[];
+      final progress = <int>[];
+      final previous = await storage.receiveResumable(
+        path,
+        owner,
+        transfer,
+        data.length,
+        44,
+        (offset) async {
+          offsets.add(offset);
+          final other = Share(root);
+          await expectLater(
+            other.resumeStatus(
+              path,
+              owner,
+              transfer,
+              data.length,
+              44,
+              digest: hash,
+            ),
+            throwsA(isA<ResumeBusy>()),
+          );
+          await expectLater(
+            other.write(path, Stream.value(data), data.length),
+            throwsA(isA<ResumeBusy>()),
+          );
+          return Stream.value(Uint8List.sublistView(data, offset));
+        },
+        digest: hash,
+        progress: progress.add,
+      );
+      expect(previous, (offset: prefix, complete: false));
+      expect(offsets, [prefix]);
+      expect(progress.last, data.length);
+      expect(scans, [prefix]);
+      expect(await fileSha256(file(path).path), hash);
+      stdout.writeln(
+        'Resume journal for $prefix bytes: '
+        'split 2 scans ${baseline.inMicroseconds} us, '
+        'single 1 scan ${elapsed.inMicroseconds} us',
+      );
+      final duplicate = await storage.receiveResumable(
+        path,
+        owner,
+        transfer,
+        data.length,
+        44,
+        (_) async => fail('A lost receipt must not open the source again'),
+        digest: hash,
+      );
+      expect(duplicate, (offset: data.length, complete: true));
+    },
+  );
+
+  test('new receive revalidates a damaged prefix after a restart', () async {
+    await expectLater(send(0, [1, 2]), throwsFormatException);
+    await expectLater(send(2, [3, 4]), throwsFormatException);
+    final partial = (await staged('.part')).single;
+    final originalTime = await partial.lastModified();
+    await partial.writeAsBytes([1, 2, 9, 4]);
+    await partial.setLastModified(originalTime);
+    final offsets = <int>[];
+    await Share(root).receiveResumable(path, owner, transfer, 6, 123, (
+      offset,
+    ) async {
+      offsets.add(offset);
+      expect(await partial.readAsBytes(), [1, 2]);
+      return Stream.value(bytes.sublist(offset));
+    }, digest: digest);
+    expect(offsets, [2]);
+    expect(await file(path).readAsBytes(), bytes);
+  });
+
+  test(
+    'same-size prefix tampering during range negotiation cannot publish',
+    () async {
+      await expectLater(send(0, [1, 2]), throwsFormatException);
+      final partial = (await staged('.part')).single;
+      await expectLater(
+        storage.receiveResumable(path, owner, transfer, 6, 123, (offset) async {
+          expect(offset, 2);
+          final time = await partial.lastModified();
+          await partial.writeAsBytes([9, 2]);
+          await partial.setLastModified(time);
+          return Stream.value(bytes.sublist(offset));
+        }, digest: digest),
+        throwsFormatException,
+      );
+      expect(await file(path).exists(), isFalse);
+      expect((await status()).offset, 0);
+    },
+  );
+
+  test(
+    'cancelling while opening the range releases the target and late response',
+    () async {
+      await expectLater(send(0, [1, 2]), throwsFormatException);
+      final opening = Completer<void>();
+      final lateRange = Completer<Stream<List<int>>>();
+      final discarded = Completer<void>();
+      final input = StreamController<List<int>>(onCancel: discarded.complete);
+      final receiving = storage.receiveResumable(
+        path,
+        owner,
+        transfer,
+        6,
+        123,
+        (offset) {
+          expect(offset, 2);
+          opening.complete();
+          return lateRange.future;
+        },
+        digest: digest,
+      );
+      final cancelled = expectLater(receiving, throwsFormatException);
+      await opening.future;
+      await Share(
+        root,
+      ).cancelResume(owner, transfer).timeout(const Duration(seconds: 2));
+      await cancelled;
+      await storage.write(path, Stream.value(bytes), bytes.length);
+      lateRange.complete(input.stream);
+      await discarded.future.timeout(const Duration(seconds: 2));
+      await input.close();
+      expect(await file(path).readAsBytes(), bytes);
+      expect(await staged('.part'), isEmpty);
+      expect(await staged('.log'), isEmpty);
+    },
+  );
+
+  test(
     'large chunks resume across 4 MiB boundaries and preserve the full digest',
     () async {
       final bytes = Uint8List(4 * 1024 * 1024 + 1024);

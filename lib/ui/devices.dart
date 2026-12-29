@@ -426,7 +426,7 @@ extension _Devices on _Workspace {
       space,
       txt('远程写入需在设备详情中单独授权。Android 端退到后台后会暂停共享。', c: sub, size: 13, lines: 4),
       space,
-      txt('硬传   0.3.7', size: 12, c: sub),
+      txt('硬传   0.3.8', size: 12, c: sub),
     ],
   );
   Future<void> nearby() async {
@@ -491,7 +491,7 @@ extension _Devices on _Workspace {
           gap,
         ],
         panel([
-          if (!kIsWeb && me['platform'] != 'Windows')
+          if (!kIsWeb && me['platform'] == 'Android')
             tile(I.smartphone, '手机直连', '蓝牙发现设备，自动协商并创建临时 Wi-Fi', nearby),
           option(I.network, '自动选择', '通过可用的局域网与 VPN 网卡发现设备'),
           option(
@@ -506,7 +506,7 @@ extension _Devices on _Workspace {
             '先在手机开启蓝牙网络共享，再在另一端的系统蓝牙设置中加入个人区域网（PAN）。',
             bluetooth: true,
           ),
-          if (!kIsWeb && me['platform'] != 'Windows' && (wired || bt))
+          if (!kIsWeb && me['platform'] == 'Android' && (wired || bt))
             tile(I.settings2, '打开网络共享设置', null, () => run('tetherSettings')),
           if (bt)
             tile(

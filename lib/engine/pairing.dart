@@ -304,7 +304,7 @@ extension DirectPairing on Mesh {
       if (args['id'] != peer ||
           code is! String ||
           !RegExp(r'^[0-9]{6}$').hasMatch(code) ||
-          !const ['Windows', 'Android'].contains(args['platform']) ||
+          !isSupportedPlatform(args['platform']) ||
           args['name'] is! String ||
           cleanName(args['name']) != args['name'] ||
           peerPort is! int ||

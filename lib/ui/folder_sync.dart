@@ -489,7 +489,7 @@ extension _FolderSync on _Workspace {
       children: [
         for (final d in choices)
           tile(
-            d['platform'] == 'Windows' ? I.monitor : I.smartphone,
+            isDesktopPlatform(d['platform']) ? I.monitor : I.smartphone,
             _syncName(d),
             d['online'] != true
                 ? '离线'

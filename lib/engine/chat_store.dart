@@ -53,6 +53,8 @@ class ChatStore {
         CREATE INDEX IF NOT EXISTS history ON messages(peer, seq);
         CREATE INDEX IF NOT EXISTS outgoing_text ON messages(seq)
           WHERE mine=1 AND kind='text' AND state='sending';
+        CREATE INDEX IF NOT EXISTS outgoing_per_peer ON messages(peer, seq)
+          WHERE mine=1 AND kind='text' AND state='sending';
         CREATE INDEX IF NOT EXISTS unread_messages ON messages(peer)
           WHERE mine=0 AND is_read=0;
         CREATE INDEX IF NOT EXISTS shared_chat_attachment
@@ -372,6 +374,30 @@ class ChatStore {
     );
     return rows.reversed.map(_message).toList();
   }
+
+  /// Dispatch reads a single row by index, even when another conversation
+  /// contains thousands of offline messages.
+  Json? nextText(String peer) {
+    final row = _db
+        .select(
+          '''
+      SELECT * FROM messages
+      WHERE peer=? AND mine=1 AND kind='text' AND state='sending'
+      ORDER BY seq LIMIT 1
+    ''',
+          [peer],
+        )
+        .firstOrNull;
+    return row == null ? null : _message(row);
+  }
+
+  void failPendingTexts(String peer) => _db.execute(
+    '''
+    UPDATE messages SET state='error'
+    WHERE peer=? AND mine=1 AND kind='text' AND state='sending'
+  ''',
+    [peer],
+  );
 
   List<Json> pending() => _db
       .select('''

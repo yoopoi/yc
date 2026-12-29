@@ -101,6 +101,26 @@ Future<void> _waitForFallback() =>
     Future<void>.delayed(const Duration(milliseconds: 700));
 
 void main() {
+  test('platform validation matches on UDP and pairing routes', () async {
+    final receiver = await _bind(), sender = await _bind();
+    final found = <(String, String)>[];
+    _start(_pc, receiver, [], receiver.port, found);
+    await _send(sender, receiver, _hello('unknown', 'e'));
+    final allowed = [
+      _hello('macOS', 'b'),
+      _hello('iOS', 'c'),
+      _hello('Linux', 'd'),
+    ];
+    for (final message in allowed) {
+      await _send(sender, receiver, message);
+    }
+    await _until(() => found.length >= allowed.length);
+    expect(
+      found.map((row) => row.$1),
+      unorderedEquals(allowed.map((m) => m['id'])),
+    );
+  });
+
   test(
     'IPv6 multicast selects a real interface on a wildcard socket',
     () async {
@@ -171,6 +191,16 @@ void main() {
       }
       final allowed = probes('fe80::a', allow: (host) => host.endsWith('%7'));
       expect(allowed.single.$3, _otherIp);
+    });
+
+    test('macOS, Linux and iOS pass the same IPv6 multicast validation', () {
+      for (final platform in ['macOS', 'Linux', 'iOS']) {
+        final link = probes(
+          'fe80::a%4',
+          data: {...message, 'platform': platform},
+        );
+        expect(link.single.$1['platform'], platform);
+      }
     });
 
     test('explicit source scope cannot fall back to a different NIC', () {

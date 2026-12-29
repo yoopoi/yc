@@ -8,6 +8,7 @@ import 'dart:typed_data';
 import 'package:basic_utils/basic_utils.dart';
 import 'package:crypto/crypto.dart';
 
+import '../platforms.dart';
 import 'storage.dart';
 import 'windows_link_hint.dart';
 
@@ -102,6 +103,10 @@ abstract class Mesh {
   bool active = false;
   HttpServer? server;
   LanDiscovery? _discovery;
+  Timer? _discoveryRetry;
+  int _discoveryFailures = 0;
+  Timer? _networkEvent;
+  bool _refreshRequested = false;
   final _linkServers = <String, HttpServer>{};
   final _linkProbes = <String>{};
   Timer? _clock;
@@ -148,7 +153,9 @@ abstract class Mesh {
   }
 
   String? binding;
-  String? warning;
+  String? _warning, _discoveryWarning, _scanWarning;
+  String? get warning => _scanWarning ?? _warning ?? _discoveryWarning;
+  set warning(String? value) => _warning = value;
   int _tick = 0;
   final _clients = <String, HttpClient>{};
   // Keep one status connection separate from long-running media streams.
@@ -253,8 +260,11 @@ abstract class Mesh {
   }
 
   Future<void> setActive(bool value) async {
-    _lifecycle++;
+    final lifecycle = ++_lifecycle;
     _refreshTask = null;
+    _refreshRequested = false;
+    _networkEvent?.cancel();
+    _networkEvent = null;
     active = value;
     _clock?.cancel();
     if (!value) {
@@ -263,9 +273,9 @@ abstract class Mesh {
       return;
     }
     await _resumeContactCleanup();
-    if (!active) return;
+    if (!active || lifecycle != _lifecycle) return;
     await refresh();
-    updateCadence();
+    if (lifecycle == _lifecycle) updateCadence();
   }
 
   Future<void> _unbind() async {
@@ -287,6 +297,7 @@ abstract class Mesh {
     }
     _closePipes((_) => true);
     _adverts.clear();
+    _resetDiscoveryRetry();
     _discovery?.close();
     _discovery = null;
     final links = _linkServers.values.toList();
@@ -318,12 +329,41 @@ abstract class Mesh {
   }
 
   Future<void>? _refreshTask;
+
+  // Connectivity callbacks often arrive in bursts (availability, addresses,
+  // routes). Limit work while guaranteeing a refresh even during churn.
+  void networkChanged() {
+    if (!active || _networkEvent != null) return;
+    _networkEvent = Timer(const Duration(milliseconds: 300), () {
+      _networkEvent = null;
+      unawaited(refreshNow());
+    });
+  }
+
+  /// The foreground refresh button and network callbacks bypass UDP backoff.
+  /// If an older scan is running, wait for one fresh inventory afterwards.
+  Future<void> refreshNow() {
+    if (!active) return Future.value();
+    _networkEvent?.cancel();
+    _networkEvent = null;
+    _refreshRequested = true;
+    return refresh();
+  }
+
   Future<void> refresh() {
     if (!active) return Future.value();
     final lifecycle = _lifecycle;
-    return _refreshTask ??= _refresh(lifecycle).whenComplete(() {
+    return _refreshTask ??= _drainRefresh(lifecycle).whenComplete(() {
       if (_lifecycle == lifecycle) _refreshTask = null;
     });
+  }
+
+  Future<void> _drainRefresh(int lifecycle) async {
+    do {
+      final immediate = _refreshRequested;
+      _refreshRequested = false;
+      await _refresh(lifecycle, immediate);
+    } while (_refreshRequested && active && lifecycle == _lifecycle);
   }
 
   Future<List<Json>> networkInterfaces() async => testing
@@ -333,7 +373,7 @@ abstract class Mesh {
             if (privateIp(e['ip'])) Json.from(e),
         ];
 
-  Future<void> _refresh(int lifecycle) async {
+  Future<void> _refresh(int lifecycle, bool immediate) async {
     bool current() => active && lifecycle == _lifecycle;
     try {
       final cards = await networkInterfaces();
@@ -356,6 +396,7 @@ abstract class Mesh {
           : all;
       if (!current()) return;
       networks = cards;
+      _scanWarning = null;
       final signature = ([
         for (final card in cards)
           if (source == null || card['ip'] == source)
@@ -395,60 +436,9 @@ abstract class Mesh {
         if (!testing) {
           await _listenOnLinks(cards, current);
           if (!current()) return;
-          try {
-            final receiver = await RawDatagramSocket.bind(
-              InternetAddress.anyIPv4,
-              discoveryPort,
-              reuseAddress: true,
-            );
-            if (!current()) {
-              receiver.close();
-              return;
-            }
-            final senders = <String, RawDatagramSocket>{};
-            try {
-              for (final ip in addresses.toSet()) {
-                try {
-                  final sender = await RawDatagramSocket.bind(ip, 0);
-                  senders[ip] = sender;
-                  sender.broadcastEnabled = true;
-                } on SocketException {
-                  // Other interfaces may still be usable.
-                }
-                if (!current()) return;
-              }
-              _discovery = LanDiscovery(
-                receiver: receiver,
-                senders: senders,
-                networks: cards
-                    .where((c) => addresses.contains(c['ip']))
-                    .toList(),
-                hello: () => hello,
-                onPeer: notice,
-                needsLink: (key) =>
-                    (trusted.containsKey(key) || _removals.containsKey(key)) &&
-                    peers[key]?['online'] != true,
-                linkAddresses: {
-                  for (final link in _linkServers.entries)
-                    link.key: link.value.address.address,
-                },
-                onReturnPath: (data, ip, local) =>
-                    unawaited(_confirmLink(data, ip, local)),
-                allowAddress: _allowedAddress,
-              );
-            } finally {
-              if (!current() || _discovery == null) {
-                receiver.close();
-                for (final socket in senders.values) {
-                  socket.close();
-                }
-              }
-            }
-          } catch (_) {
-            if (current()) warning = '自动发现不可用，请使用 IP 地址连接';
-          }
         }
       }
+      if (discoveryEnabled) await _ensureDiscovery(current, immediate);
       if (!current()) return;
       broadcast();
       _expirePairing();
@@ -459,18 +449,30 @@ abstract class Mesh {
             !trusted.containsKey(key) && now - (_seen[key] ?? 0) > 25000,
       );
       for (final key in trusted.keys.toList()) {
-        if (_tick % 3 == 1 ||
+        if (immediate ||
+            _tick % 3 == 1 ||
             peers[key]?['online'] == true ||
             now - (_seen[key] ?? 0) < 6500) {
           unawaited(check(key));
         }
       }
     } catch (_) {
-      if (current()) warning = '无法启动共享，请检查网络或端口占用';
+      if (current()) {
+        _scanWarning = server == null ? '无法启动共享，请检查网络或端口占用' : '暂时无法刷新网络，正在重试。';
+      }
     }
   }
 
   void broadcast() => _discovery?.broadcast();
+
+  // Tests use explicit loopback sockets only, never the production LAN.
+  bool get discoveryEnabled => !testing;
+  Future<RawDatagramSocket> bindDiscoverySocket(String? local) =>
+      RawDatagramSocket.bind(
+        local ?? InternetAddress.anyIPv4,
+        local == null ? discoveryPort : 0,
+        reuseAddress: true,
+      );
 
   void _rememberRoute(String key, String ip, int port) {
     final candidates = routes[key] ??= {};
@@ -496,7 +498,7 @@ abstract class Mesh {
         (!testing && port != servicePort) ||
         key == id ||
         !validId(key) ||
-        !['Android', 'Windows'].contains(data['platform'])) {
+        !isSupportedPlatform(data['platform'])) {
       return;
     }
     if (!peers.containsKey(key) && peers.length >= 128) return;
@@ -845,8 +847,8 @@ abstract class Mesh {
     }
     final hubs = _adverts.keys.where((hub) => _canRelay(hub, key)).toList()
       ..sort((a, b) {
-        final aPc = peers[a]?['platform'] == 'Windows';
-        final bPc = peers[b]?['platform'] == 'Windows';
+        final aPc = isDesktopPlatform(peers[a]?['platform']);
+        final bPc = isDesktopPlatform(peers[b]?['platform']);
         return aPc == bPc ? a.compareTo(b) : (aPc ? -1 : 1);
       });
     for (final hub in hubs) {
@@ -866,6 +868,7 @@ abstract class Mesh {
   }
 
   Future<void> _recordStatus(String key, Json peer, Json stats) async {
+    final becameOnline = peer['online'] != true;
     final requested = stats.remove('needsReverse') == true;
     final routes = stats.remove('routes');
     peer.addAll({
@@ -888,6 +891,7 @@ abstract class Mesh {
     }
     final record = trusted[key];
     final saved = record['peer'];
+    if (becameOnline) onPeerOnline(key);
     // Preserve the most recent authenticated IPv6 endpoint across IPv4,
     // relay and app restarts. A discovery announcement alone cannot set it.
     final link =
@@ -1092,6 +1096,7 @@ abstract class Mesh {
             attempts++ >= 5 ||
             args['pin'] != pin ||
             args['id'] != key ||
+            !isSupportedPlatform(args['platform']) ||
             args['port'] != (testing ? args['port'] : servicePort)) {
           throw const FormatException('配对码错误或过期，请重新生成');
         }
@@ -1162,6 +1167,7 @@ abstract class Mesh {
     }
   }
 
+  void onPeerOnline(String key) {}
   void onEndpointClosed([String? key]) {}
   Future<void> servePeer(HttpRequest request, String key, bool writable);
 }

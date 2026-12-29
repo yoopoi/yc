@@ -57,6 +57,28 @@ void main() {
   List<String> ids(List<Json> rows) =>
       rows.map((r) => r['id'] as String).toList();
 
+  test(
+    'offline backlog dispatch reads the oldest text for each peer independently',
+    () {
+      store.putBatch([
+        for (var i = 0; i < 500; i++)
+          text('off-$i', peer: 'offline', mine: true, at: 600 - i),
+        text('received', peer: 'live'),
+        text('one', peer: 'live', mine: true),
+        text('two', peer: 'live', mine: true),
+      ]);
+      expect(store.nextText('none'), isNull);
+      expect(store.nextText('live')?['id'], 'one');
+      expect(store.nextText('offline')?['id'], 'off-0');
+      store.update('one', 'live', {'state': 'sent'});
+      expect(store.nextText('live')?['id'], 'two');
+      store.failPendingTexts('offline');
+      expect(store.nextText('offline'), isNull);
+      expect(store.get('off-499', 'offline')?['state'], 'error');
+      expect(store.pending().single['id'], 'two');
+    },
+  );
+
   test('share imports roll back together and replay exactly once', () async {
     final rows = [text('one'), text('two', peer: 'b')];
     Iterable<Json> interrupted() sync* {

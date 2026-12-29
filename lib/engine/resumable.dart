@@ -187,102 +187,69 @@ extension _Resumable on Desk {
         guard();
       }
     }
-    final int offset;
-    final bool complete;
-    if (to == id) {
-      final status = await storage.resumeStatus(
-        path,
-        from,
-        key,
-        size,
-        time,
-        digest: digest,
-        staged: staged,
-      );
-      offset = status.offset;
-      complete = status.complete;
-    } else {
-      final status = await remote(to, 'resume', {
-        'action': staged ? 'stageStatus' : 'status',
-        'shareId': ?task['toShare'],
-        'key': key,
-        'path': path,
-        'size': size,
-        'time': time,
-        'digest': digest,
-      });
-      if (status['busy'] == true) throw const HttpException('接收端正在保存进度');
-      offset = status['offset'];
-      complete = status['complete'];
-    }
-    guard();
-    if (offset < 0 || offset > size || (complete && offset != size)) {
-      throw const FormatException('接收端返回的文件位置无效');
-    }
-    if (!complete && (offset > 0 || task['done'] > base)) {
-      task['resumedAt'] = base + offset;
-      // Report an actual, validated offset, not the amount buffered in a socket.
+    Future<Stream<List<int>>> openRange(int offset) async {
+      guard();
+      if (offset > 0 || task['done'] > base) {
+        task['resumedAt'] = base + offset;
+        // Report an actual, validated offset, not the amount buffered in a socket.
+        _speed(task, base + offset);
+        if (task['receipt'] != null) {
+          unawaited(_receipt(task, 'waiting', task: task, checkpoint: true));
+        }
+      }
       _speed(task, base + offset);
-      if (task['receipt'] != null) {
-        unawaited(_receipt(task, 'waiting', task: task, checkpoint: true));
+      final Stream<List<int>> input;
+      if (offset == size) {
+        input = const Stream.empty();
+      } else if (from == id) {
+        input = File(
+          await (external ?? share).resolve(item['path']),
+        ).openRead(offset, size);
+      } else {
+        final res = await request(
+          from,
+          'file',
+          path: item['path'],
+          range: 'bytes=$offset-',
+          headers: {
+            'x-sync-time': '$time',
+            'x-sync-chat': ?chat,
+            'x-sync-share': ?task['fromShare'],
+          },
+        );
+        if (res.statusCode != 206 ||
+            res.contentLength != size - offset ||
+            res.headers.value('content-range') !=
+                'bytes $offset-${size - 1}/$size' ||
+            res.headers.value('x-sync-time') != '$time') {
+          await res.listen((_) {}).cancel();
+          throw const FormatException('源文件已变更或对方未正确响应范围请求');
+        }
+        input = res;
       }
-    }
-    if (complete) {
-      _samples.remove(task['key']);
-      return;
-    }
-    _speed(task, base + offset);
-    final Stream<List<int>> input;
-    if (offset == size) {
-      input = const Stream.empty();
-    } else if (from == id) {
-      input = File(
-        await (external ?? share).resolve(item['path']),
-      ).openRead(offset, size);
-    } else {
-      final res = await request(
-        from,
-        'file',
-        path: item['path'],
-        range: 'bytes=$offset-',
-        headers: {
-          'x-sync-time': '$time',
-          'x-sync-chat': ?chat,
-          'x-sync-share': ?task['fromShare'],
-        },
-      );
-      if (res.statusCode != 206 ||
-          res.contentLength != size - offset ||
-          res.headers.value('content-range') !=
-              'bytes $offset-${size - 1}/$size' ||
-          res.headers.value('x-sync-time') != '$time') {
-        await res.listen((_) {}).cancel();
-        throw const FormatException('源文件已变更或对方未正确响应范围请求');
+      try {
+        guard();
+      } catch (_) {
+        await input.listen((_) {}).cancel();
+        rethrow;
       }
-      input = res;
+      var position = offset;
+      return input.timeout(const Duration(seconds: 35)).map((chunk) {
+        guard();
+        position += chunk.length;
+        if (to != id) _speed(task, base + position);
+        return chunk;
+      });
     }
-    try {
-      guard();
-    } catch (_) {
-      await input.listen((_) {}).cancel();
-      rethrow;
-    }
-    var position = offset;
-    final stream = input.timeout(const Duration(seconds: 35)).map((chunk) {
-      guard();
-      position += chunk.length;
-      if (to != id) _speed(task, base + position);
-      return chunk;
-    });
+
     if (to == id) {
-      await storage.writeResumable(
+      final previous = await storage.receiveResumable(
         path,
         from,
         key,
         size,
         time,
-        offset,
-        stream,
+        openRange,
         digest: digest,
         staged: staged,
         progress: (written) {
@@ -290,29 +257,55 @@ extension _Resumable on Desk {
           _speed(task, base + written);
         },
       );
-    } else {
-      final ack = await body(
-        await request(
-          to,
-          'upload',
-          path: path,
-          stream: stream,
-          length: size - offset,
-          headers: {
-            'x-sync-transfer': key,
-            if (staged) 'x-sync-stage': '1',
-            'x-sync-share': ?task['toShare'],
-            'x-sync-offset': '$offset',
-            'x-sync-size': '$size',
-            'x-sync-time': '$time',
-            'x-sync-digest': digest,
-          },
-        ),
-      );
-      if (ack['busy'] == true) throw const HttpException('接收端正在保存进度');
-      if (ack['complete'] != true || ack['offset'] != size) {
-        throw const FormatException('对方未确认完整接收文件');
+      if (previous.complete) {
+        guard();
+        _samples.remove(key);
       }
+      return;
+    }
+
+    final status = await remote(to, 'resume', {
+      'action': staged ? 'stageStatus' : 'status',
+      'shareId': ?task['toShare'],
+      'key': key,
+      'path': path,
+      'size': size,
+      'time': time,
+      'digest': digest,
+    });
+    if (status['busy'] == true) throw const HttpException('接收端正在保存进度');
+    final int offset = status['offset'];
+    final bool complete = status['complete'];
+    guard();
+    if (offset < 0 || offset > size || (complete && offset != size)) {
+      throw const FormatException('接收端返回的文件位置无效');
+    }
+    if (complete) {
+      _samples.remove(key);
+      return;
+    }
+    final stream = await openRange(offset);
+    final ack = await body(
+      await request(
+        to,
+        'upload',
+        path: path,
+        stream: stream,
+        length: size - offset,
+        headers: {
+          'x-sync-transfer': key,
+          if (staged) 'x-sync-stage': '1',
+          'x-sync-share': ?task['toShare'],
+          'x-sync-offset': '$offset',
+          'x-sync-size': '$size',
+          'x-sync-time': '$time',
+          'x-sync-digest': digest,
+        },
+      ),
+    );
+    if (ack['busy'] == true) throw const HttpException('接收端正在保存进度');
+    if (ack['complete'] != true || ack['offset'] != size) {
+      throw const FormatException('对方未确认完整接收文件');
     }
   }
 }
