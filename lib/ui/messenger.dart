@@ -38,7 +38,9 @@ class _MessengerState extends _Workspace {
 
   @override
   void back() {
-    if (_cancelMessageSelection != null) {
+    if (_closeEmoji != null) {
+      _closeEmoji!();
+    } else if (_cancelMessageSelection != null) {
       _cancelMessageSelection!();
     } else if (query.isNotEmpty || searchFocus.hasFocus) {
       searchFocus.unfocus();
@@ -57,6 +59,7 @@ class _MessengerState extends _Workspace {
         ModalRoute.of(context)?.isCurrent != true) {
       return false;
     }
+    if (searchFocus.hasFocus && _composing(search)) return false;
     if (event.logicalKey == LogicalKeyboardKey.escape) {
       if (_drag.hover.value != null) {
         _drag.clear();
@@ -89,6 +92,7 @@ class _MessengerState extends _Workspace {
       canPop:
           (wide || here.device.isEmpty) &&
           query.isEmpty &&
+          _closeEmoji == null &&
           _cancelMessageSelection == null,
       onPopInvokedWithResult: (popped, _) {
         if (!popped) back();
@@ -304,7 +308,7 @@ extension _MessengerActions on _Workspace {
       }
       final result = await run('removeContact', {'device': id});
       if (result == null || !mounted) return;
-      _chatDrafts.remove(id);
+      _chatDrafts.remove(id)?.input.dispose();
       if (here.device == id) go('chat');
       info('已删除好友，将自动同步到对方设备');
     }

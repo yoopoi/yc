@@ -179,12 +179,15 @@ extension _Chat on Desk {
   void _restoreChat() {
     if (_chats == null) return;
     _finishChatImport();
-    for (final o in _offers.where((o) => o['chat'] == true)) {
-      _inboxFile(o);
-    }
-    for (final t in _tasks.where((t) => t['chat'] == true)) {
-      _syncFileMessage(t);
-    }
+    if (_offers.isEmpty && _tasks.isEmpty) return;
+    _store.restoreTransfers(() {
+      for (final o in _offers.where((o) => o['chat'] == true)) {
+        _inboxFile(o);
+      }
+      for (final t in _tasks.where((t) => t['chat'] == true)) {
+        _syncFileMessage(t);
+      }
+    });
   }
 
   void _inboxFile(Json offer) {
@@ -233,35 +236,47 @@ extension _Chat on Desk {
     }
   }
 
-  Json _present(Json row) {
-    if (row['kind'] != 'file') return row;
-    final peer = row['peer'], mid = row['id'];
-    final task = _tasks
-        .where(
-          (t) =>
-              t['chat'] == true &&
-              (row['mine'] == true
-                  ? t['to'] == peer && t['key'] == mid
-                  : t['from'] == peer && t['receipt'] == mid),
-        )
-        .firstOrNull;
-    final offer = _offers
-        .where(
-          (o) => o['chat'] == true && o['from'] == peer && o['receipt'] == mid,
-        )
-        .firstOrNull;
-    return {
-      ...row,
-      if (task != null) ...{
+  // Index only the visible page. A transfer queue can be much longer than
+  // the page. Keep the newest match, with IDs scoped by peer and direction.
+  List<Json> _presentPage(Iterable<Json> entries) {
+    final page = <Json>[];
+    final outgoing = <(String, String), Json>{};
+    final incoming = <(String, String), Json>{};
+    final pending = <(String, String), Json>{};
+    for (final entry in entries) {
+      if (entry['kind'] != 'file') {
+        page.add(entry);
+        continue;
+      }
+      final row = Json.from(entry);
+      page.add(row);
+      final key = (row['peer'] as String, row['id'] as String);
+      (row['mine'] == true ? outgoing : incoming)[key] = row;
+      if (_offers.isNotEmpty) pending[key] = row;
+    }
+    for (final task in _tasks) {
+      if (outgoing.isEmpty && incoming.isEmpty) break;
+      if (task['chat'] != true) continue;
+      final row = task['outgoing'] == true
+          ? outgoing.remove((task['to'], task['key']))
+          : incoming.remove((task['from'], task['receipt']));
+      if (row == null) continue;
+      row.addAll({
         'key': task['key'],
         'state': _fileState(task),
         'done': task['done'],
         'total': task['total'],
         'speed': task['speed'] ?? 0,
         'resumedAt': ?task['resumedAt'],
-      },
-      if (offer != null) 'offer': offer['offer'],
-    };
+      });
+    }
+    for (final offer in _offers) {
+      if (pending.isEmpty) break;
+      if (offer['chat'] != true) continue;
+      final row = pending.remove((offer['from'], offer['receipt']));
+      if (row != null) row['offer'] = offer['offer'];
+    }
+    return page;
   }
 
   Json _outgoingFileRow(
@@ -294,8 +309,85 @@ extension _Chat on Desk {
     Share? staging,
     DropSource? dropped,
   }) async {
-    if (item['dir']) throw const FormatException('聊天仅支持发送文件');
     final token = randomKey();
+    final time = await _copyAttachment(
+      peer,
+      token,
+      item,
+      staging: staging,
+      dropped: dropped,
+    );
+    _store.put(_outgoingFileRow(peer, token, {...item, 'time': time}));
+    if (peer == id) return token;
+    final task = _outgoing(peer, {
+      ...item,
+      'path': item['name'],
+      'time': time,
+    }, batch);
+    task.addAll({'chat': true, 'key': token});
+    await _commitJobs([task]);
+    unawaited(_dispatch(task));
+    return token;
+  }
+
+  // A multi-file selection shares the draft journal. No network offers or
+  // visible rows are published until every immutable copy is ready.
+  Future<void> _sendAttachments(
+    String peer,
+    List<(DropSource?, Json)> sources, {
+    Share? staging,
+  }) async {
+    if (sources.isEmpty) return;
+    if (sources.length == 1) {
+      final (dropped, item) = sources.single;
+      await _sendAttachment(
+        peer,
+        randomKey(),
+        item,
+        staging: staging,
+        dropped: dropped,
+      );
+      return;
+    }
+    if (!_canChatWith(peer)) throw const FormatException('设备已取消配对');
+    final grant = trusted[peer];
+    final files = [
+      for (final (_, item) in sources)
+        _DraftFile(peer, {...item, 'path': item['name']}),
+    ];
+    _store.reserveDrafts(peer, {
+      for (final file in files) file.token: file.name,
+    });
+    try {
+      for (var i = 0; i < sources.length; i++) {
+        final (dropped, item) = sources[i];
+        final file = files[i];
+        file.item['time'] = await _copyAttachment(
+          peer,
+          file.token,
+          item,
+          staging: staging,
+          dropped: dropped,
+        );
+        if (_stopping || !identical(grant, trusted[peer])) {
+          throw const FormatException('会话已变更，请重新选择设备');
+        }
+      }
+      await _publishDraft(peer, files, null);
+    } catch (_) {
+      await _chats?.discardDrafts([for (final file in files) file.token]);
+      rethrow;
+    }
+  }
+
+  Future<int> _copyAttachment(
+    String peer,
+    String token,
+    Json item, {
+    Share? staging,
+    DropSource? dropped,
+  }) async {
+    if (item['dir']) throw const FormatException('聊天仅支持发送文件');
     await _fileDirectory(peer, token);
     final source = File(
       await (dropped ?? staging ?? share).resolve(item['path']),
@@ -317,17 +409,7 @@ extension _Chat on Desk {
     final saved = File(await _chatFiles.resolve(target));
     final time = (await saved.lastModified()).millisecondsSinceEpoch;
     if (!_canChatWith(peer)) throw const FormatException('设备已取消配对');
-    _store.put(_outgoingFileRow(peer, token, {...item, 'time': time}));
-    if (peer == id) return token;
-    final task = _outgoing(peer, {
-      ...item,
-      'path': item['name'],
-      'time': time,
-    }, batch);
-    task.addAll({'chat': true, 'key': token});
-    await _commitJobs([task]);
-    unawaited(_dispatch(task));
-    return token;
+    return time;
   }
 
   Future<File> _chatPreviewFile(String peer, String token) async {
@@ -385,7 +467,12 @@ extension _Chat on Desk {
   }
 
   void _wakeForward(String peer, String previous) {
-    if (!active || _stopping || peers[peer]?['online'] != true) return;
+    if (!active ||
+        _stopping ||
+        _resending.contains(peer) ||
+        peers[peer]?['online'] != true) {
+      return;
+    }
     final task = _tasks
         .where(
           (t) =>
@@ -546,13 +633,7 @@ extension _Chat on Desk {
       }
       sources.add((file, item));
     }
-    final batch = randomKey();
-    await _duringTransfer(() async {
-      for (final (file, item) in sources) {
-        if (!_canChatWith(peer)) throw const FormatException('设备已取消配对');
-        await _sendAttachment(peer, batch, item, dropped: file);
-      }
-    });
+    await _duringTransfer(() => _sendAttachments(peer, sources));
     return {'count': sources.length};
   }
 
@@ -566,12 +647,12 @@ extension _Chat on Desk {
       final page = await _store.search(a, grants.keys.toSet());
       return {
         ...page,
-        'messages': [
+        'messages': _presentPage([
           for (final Json row in page['messages'])
             if (_canChatWith(row['peer']) &&
                 identical(grants[row['peer']], trusted[row['peer']]))
-              _present(row),
-        ],
+              row,
+        ]),
       };
     }
     if (op == 'chatList') {
@@ -591,10 +672,9 @@ extension _Chat on Desk {
       );
       if (before == null && after == null) _store.read(peer);
       return {
-        'messages': [
-          for (final row in rows.take(100))
-            _present({'favorite': false, ...row}),
-        ],
+        'messages': _presentPage([
+          for (final row in rows.take(100)) {'favorite': false, ...row},
+        ]),
         'newer': after != null && rows.length > 100,
       };
     }
@@ -611,10 +691,9 @@ extension _Chat on Desk {
       final page = _store.locate(peer, token);
       return {
         ...page,
-        'messages': [
-          for (final Json row in page['messages'])
-            _present({'favorite': false, ...row}),
-        ],
+        'messages': _presentPage([
+          for (final Json row in page['messages']) {'favorite': false, ...row},
+        ]),
       };
     }
     if (op == 'chatOpen' ||
@@ -678,11 +757,11 @@ extension _Chat on Desk {
         await native('import', {'dir': temp.path});
         final items = await staging.list('');
         if (items.length > 40) throw const FormatException('一次最多发送 40 个文件');
-        await _duringTransfer(() async {
-          for (final item in items) {
-            await _sendAttachment(peer, batch, item, staging: staging);
-          }
-        });
+        await _duringTransfer(
+          () => _sendAttachments(peer, [
+            for (final item in items) (null, item),
+          ], staging: staging),
+        );
         return {'count': items.length};
       } finally {
         // The picker writes private temporary copies, never the originals.
@@ -697,12 +776,9 @@ extension _Chat on Desk {
       if (items.isEmpty || items.length > 40) {
         throw const FormatException('请选择 1 到 40 个文件');
       }
-      final batch = randomKey();
-      await _duringTransfer(() async {
-        for (final item in items) {
-          await _sendAttachment(peer, batch, item);
-        }
-      });
+      await _duringTransfer(
+        () => _sendAttachments(peer, [for (final item in items) (null, item)]),
+      );
       return {'count': items.length};
     }
     final row = _outgoingTextRow(peer, _text(a['text']));

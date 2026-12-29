@@ -3,6 +3,8 @@ part of 'desk.dart';
 const _live = {'waiting', 'running', 'reconnecting'};
 const _finalStates = {'complete', 'declined', 'error', 'cancelled'};
 const _offerLifetime = Duration(minutes: 10);
+const _inboxLimit = 40;
+const _inboxFull = '对方有太多未处理的请求';
 
 extension _Tasks on Desk {
   bool _activeTask(Json t) => _live.contains(t['state']);
@@ -85,6 +87,15 @@ extension _Tasks on Desk {
           t['sent'] == true &&
           _activeTask(t) &&
           (t['sentAt'] ?? t['at']) < cutoff) {
+        // A manual approval may have happened just before a long outage.
+        // Ask for its status on reconnect without creating another offer.
+        if (t['approvalPending'] == true) {
+          t.remove('sent');
+          _disconnected(t);
+          _syncFileMessage(t);
+          _saveSoon();
+          continue;
+        }
         t.addAll({'state': 'error', 'error': '等待对方确认超时', 'speed': 0});
         _syncFileMessage(t);
         _saveSoon();
@@ -95,14 +106,16 @@ extension _Tasks on Desk {
 
   // Auto-receive follows the same journal and conflict checks as a manual
   // acceptance. A failed preflight leaves the request available for review.
-  Future<void> _acceptAutomatically(Json offer) async {
+  Future<Json> _acceptAutomatically(Json offer) async {
     final peer = offer['from'];
+    if (offer['chat'] == true) {
+      _offers.remove(offer);
+      final task = await _startTransfer(peer, offer, id, '', offer: offer);
+      // A persisted copy is accepted even before a worker becomes available.
+      // Convey that in-band if the separate receipt cannot get back to us.
+      return {'state': _activeTask(task) ? 'waiting' : task['state']};
+    }
     try {
-      if (offer['chat'] == true) {
-        if (!_offers.remove(offer)) return;
-        await _startTransfer(peer, offer, id, '', offer: offer);
-        return;
-      }
       final result = await _dropTransfer({
         'ask': true,
         'to': id,
@@ -122,6 +135,7 @@ extension _Tasks on Desk {
     } catch (_) {
       if (_offers.contains(offer)) await persist();
     }
+    return {};
   }
 
   void _watchTransfers() {
@@ -144,7 +158,7 @@ extension _Tasks on Desk {
           unawaited(_deliver(key));
         }
       }
-      final sending = <String>{};
+      final sending = <String, List<Json>>{};
       for (final t in _tasks.where(_activeTask).toList().reversed) {
         final String key = t['key'];
         if (_workers.containsKey(key)) continue;
@@ -163,13 +177,13 @@ extension _Tasks on Desk {
               now - (t['updated'] ?? 0) > 2500) {
             _disconnected(t);
           }
-          if (t['state'] != 'reconnecting' || peers[to]?['online'] != true) {
+          if (!_retryingOffer(t) || peers[to]?['online'] != true) {
             continue;
           }
           if (t['sent'] == true || t['accepted'] == true) {
             t['state'] = 'waiting';
-          } else if ((_retry[key] ?? 0) <= now && sending.add(to)) {
-            unawaited(_dispatch(t));
+          } else if ((_retry[key] ?? 0) <= now && !_resending.contains(to)) {
+            (sending[to] ??= []).add(t);
           }
           continue;
         }
@@ -177,7 +191,66 @@ extension _Tasks on Desk {
         final endpoints = {t['from'], t['to']}..remove(id);
         if (endpoints.every((x) => peers[x]?['online'] == true)) _launch(t);
       }
+      for (final entry in sending.entries) {
+        unawaited(_resumeOffers(entry.key, entry.value));
+      }
     });
+  }
+
+  // Waiting for approval capacity is not a network outage. Only retry
+  // unsent jobs that were deferred, never a fresh batch or a pending offer.
+  bool _retryingOffer(Json t) =>
+      t['state'] == 'reconnecting' ||
+      (t['state'] == 'waiting' &&
+          t['sent'] != true &&
+          t['accepted'] != true &&
+          _retry.containsKey(t['key']));
+
+  bool _offerWindowFull(String peer) {
+    var pending = 0, copies = 0;
+    for (final t in _tasks) {
+      if (t['to'] != peer || t['outgoing'] != true || !_activeTask(t)) continue;
+      if (t['accepted'] == true) {
+        if (++copies >= 24) return true;
+      } else if (t['sent'] == true && ++pending >= _inboxLimit) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // The watchdog only discovers work. Drain each peer's backlog in order
+  // without imposing a one-second delay between successful offers.
+  Future<void> _resumeOffers(String peer, List<Json> jobs) async {
+    if (!_resending.add(peer)) return;
+    final generation = _generation;
+    try {
+      for (final task in jobs) {
+        // A manual decision frees an inbox slot immediately. Status queries
+        // do not create invitations and must work even when the inbox is full.
+        if (task['approvalPending'] != true && _offerWindowFull(peer)) {
+          final slot = _offerSlots[peer] = Completer<void>();
+          try {
+            await slot.future.timeout(const Duration(seconds: 1));
+          } on TimeoutException {
+            break;
+          } finally {
+            _offerSlots.remove(peer);
+          }
+        }
+        if (_stopping ||
+            !active ||
+            _generation != generation ||
+            peers[peer]?['online'] != true) {
+          break;
+        }
+        if (!_retryingOffer(task)) continue;
+        await _dispatch(task);
+        if (_retryingOffer(task)) break;
+      }
+    } finally {
+      _resending.remove(peer);
+    }
   }
 
   bool _temporary(Object e) {
@@ -261,6 +334,12 @@ extension _Tasks on Desk {
     }
   }
 
+  void _waitForInbox(Json task) {
+    task['state'] = 'waiting';
+    _retry[task['key']] = now;
+    _watchTransfers();
+  }
+
   Future<void> _dispatch(Json t, {bool propagate = false}) async {
     if (!_activeTask(t) ||
         _stopping ||
@@ -277,14 +356,24 @@ extension _Tasks on Desk {
       _saveSoon();
       return;
     }
+    if (t['approvalPending'] != true && (_inboxRetry[t['to']] ?? 0) > now) {
+      _waitForInbox(t);
+      return;
+    }
     final run = _sendOffer(t);
+    _retry.remove(t['key']);
     _workers[t['key']] = run;
     _watchTransfers();
     try {
       await run;
     } catch (e) {
       if (!_activeTask(t) || t['accepted'] == true) return;
-      if (_temporary(e)) {
+      if (e is FormatException && e.message == _inboxFull) {
+        // Other devices can also occupy the inbox. Back off the entire peer
+        // until a decision arrives or a slot freed by another sender is due.
+        _inboxRetry[t['to']] = now + 3000;
+        _waitForInbox(t);
+      } else if (_temporary(e)) {
         _disconnected(t);
       } else {
         t.addAll({'state': 'error', 'error': message(e)});
@@ -317,22 +406,91 @@ extension _Tasks on Desk {
       throw const FormatException('源文件已更改，请重新选择');
     }
     if (!_activeTask(t)) return;
-    await remote(t['to'], 'offer', {
+    final response = await remote(t['to'], 'offer', {
       ...normalize(t),
       'receipt': t['key'],
       if (t['chat'] == true) 'chat': true,
+      if (t['approvalPending'] == true) 'checkOnly': true,
     });
     t['sentAt'] = now;
     t['sent'] = true;
+    if (t['chat'] == true && _activeTask(t)) {
+      final state = response['state'];
+      // A replay can find a finished transfer even after its receipt and
+      // transfer history have been cleared. Do not download it a second time.
+      if (_finalStates.contains(state)) {
+        return _applyReceipt(t['to'], {
+          'key': t['key'],
+          'state': state,
+          'total': t['size'],
+          'done': state == 'complete' ? t['size'] : t['done'],
+        });
+      }
+      if (state == 'waiting' && t['accepted'] != true) {
+        t['accepted'] = true;
+        t['state'] = 'waiting';
+        t['updated'] = now;
+      } else if (state == 'pending' && t['accepted'] != true) {
+        t['approvalPending'] = true;
+      }
+    }
     if (_activeTask(t) && t['accepted'] != true) t['state'] = 'waiting';
   }
 
   Json get _withdrawn => settings['withdrawn'] ??= <String, dynamic>{};
-  bool _knownOffer(String peer, String token) {
-    if (_withdrawn.containsKey('$peer/$token')) return true;
-    return _offers.any((o) => o['from'] == peer && o['receipt'] == token) ||
-        _tasks.any((t) => t['from'] == peer && t['receipt'] == token) ||
-        _outbox.containsKey('receipt/$peer/$token');
+  Json? _knownOffer(String peer, String token, Json item, bool chat) {
+    if (_withdrawn.containsKey('$peer/$token')) return {'state': 'cancelled'};
+    bool matches(Json row) => row['from'] == peer && row['receipt'] == token;
+    bool sameFile(Json row) =>
+        row['name'] == item['name'] &&
+        row['size'] == item['size'] &&
+        row['time'] == item['time'];
+    const conflict = FormatException('文件邀请与原始消息不匹配');
+    final pending = _offers.where(matches).firstOrNull;
+    final task = _tasks.where(matches).firstOrNull;
+    final known = pending ?? task;
+    if (known != null) {
+      if ((known['chat'] == true) != chat) throw conflict;
+      if (!chat) return {};
+      if (!sameFile(known)) throw conflict;
+      if (task == null) return {'state': 'pending'};
+      if (task['outgoing'] == true || task['to'] != id) throw conflict;
+      return {'state': _activeTask(task) ? 'waiting' : task['state']};
+    }
+    final row = (chat ? _store : _chats)?.get(token, peer);
+    if (row != null) {
+      if (!chat ||
+          row['kind'] != 'file' ||
+          row['mine'] != false ||
+          !sameFile(row)) {
+        throw conflict;
+      }
+      if (_finalStates.contains(row['state'])) return {'state': row['state']};
+      if (!_live.contains(row['state'])) throw const FormatException('文件消息无效');
+      // SQLite can precede the settings commit. An identical replay must
+      // rebuild a missing queue entry, preserving the immutable message row.
+    }
+    final receipt = _outbox['receipt/$peer/$token'];
+    if (receipt != null) return {'state': receipt['data']['state']};
+    return null;
+  }
+
+  // File offers and terminal receipts keep their durability barrier: the
+  // receiver cannot discard its retry journal before this save succeeds.
+  // Group closely spaced receipt updates when replaying a large queue.
+  Future<void> _persistReceipt(Json task) {
+    if (_stopping || task['chat'] != true || _tasks.length <= 100) {
+      return persist();
+    }
+    return _receiptSave ??= Future<void>.delayed(
+      const Duration(milliseconds: 60),
+      () {
+        // persist() snapshots synchronously. Changes arriving during disk
+        // IO must join a new save, never the already frozen transaction.
+        _receiptSave = null;
+        return persist();
+      },
+    );
   }
 
   Future<void> _applyReceipt(String peer, Json receipt) async {
@@ -377,10 +535,18 @@ extension _Tasks on Desk {
       if (state != 'waiting') 'speed': 0,
       if (offset is int && offset > 0 && offset <= total) 'resumedAt': offset,
     });
-    if (!_activeTask(t)) _samples.remove(t['key']);
+    if (!_activeTask(t)) {
+      _samples.remove(t['key']);
+      _retry.remove(t['key']);
+      // A large offline queue may receive no new jobs during its entire
+      // drain. Exclude completed batches from subsequent settings writes.
+      _trim();
+    }
     if (initial || !_activeTask(t)) {
+      _inboxRetry.remove(peer);
+      _offerSlots.remove(peer)?.complete();
       _syncFileMessage(t);
-      await persist();
+      await _persistReceipt(t);
       if (t['sharedRef'] != null && !_activeTask(t)) await _collectShares();
     } else {
       _saveSoon();
@@ -471,6 +637,7 @@ extension _Tasks on Desk {
   }
 
   Future<void> _forgetTransfers(String peer) async {
+    _inboxRetry.remove(peer);
     _offers.removeWhere((o) => o['from'] == peer);
     for (final t in _tasks.where(_activeTask).toList()) {
       if (t['from'] == peer || t['to'] == peer) await _cancel(t);
@@ -500,6 +667,7 @@ extension _Tasks on Desk {
     _retry.remove(key);
     t['speed'] = 0;
     _syncFileMessage(t);
+    _trim();
     final String? release = t['to'] == id
         ? null
         : _enqueue(t['to'], 'resume', {'action': 'release', 'key': key});
@@ -517,7 +685,7 @@ extension _Tasks on Desk {
     await _storageFor(t).cancelResume(t['from'], key);
   }
 
-  Future<void> _startTransfer(
+  Future<Json> _startTransfer(
     String source,
     Json item,
     String dest,
@@ -565,21 +733,22 @@ extension _Tasks on Desk {
       t.addAll({'state': 'error', 'error': message(e)});
       await _settle(t);
     }
+    return t;
   }
 
   void _launch(Json t) {
     final String key = t['key'];
     if (_stopping || _workers.containsKey(key)) return;
-    // Dragging hundreds of files must not start hundreds of concurrent hash
-    // isolates, disk writers and sockets.
-    final drop = t['drop'] == true;
-    if (drop) {
-      if (_runningDrops >= 3) {
-        t['state'] = 'waiting';
-        return;
+    // Reconnecting a large inbox and dragging a directory share the same
+    // disk, network sockets and hash isolates. Bound all copy workers.
+    if (_runningCopies >= 3) {
+      t['state'] = 'waiting';
+      if (t['receipt'] != null) {
+        unawaited(_receipt(t, 'waiting', task: t));
       }
-      _runningDrops++;
+      return;
     }
+    _runningCopies++;
     _retry.remove(key);
     t['state'] = 'running';
     _watchTransfers();
@@ -591,10 +760,10 @@ extension _Tasks on Desk {
         })
         .whenComplete(() {
           _workers.remove(key);
-          if (drop) {
-            _runningDrops--;
+          _runningCopies--;
+          if (!_stopping && active) {
             final next = _tasks.reversed
-                .where((task) => task['drop'] == true && _readyCopy(task))
+                .where((task) => task['outgoing'] != true && _readyCopy(task))
                 .firstOrNull;
             if (next != null) _launch(next);
           }

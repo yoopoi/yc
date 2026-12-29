@@ -303,7 +303,7 @@ extension _Explorer on _Workspace {
     int size,
     J result,
     bool shouldDownload,
-    Future<void> Function(BuildContext) external,
+    Future<void> Function(BuildContext)? external,
   ) async {
     final String url = result['url'];
     if (me['platform'] == 'Android' &&
@@ -329,12 +329,13 @@ extension _Explorer on _Workspace {
                       iconBtn(I.chevronLeft, '返回', () => Navigator.pop(ctx)),
                       Expanded(child: txt(name, bold: true, size: 15)),
                       if (wide) txt(bytes(size), c: sub, size: 13),
-                      iconBtn(
-                        shouldDownload ? I.download : I.externalLink,
-                        shouldDownload ? '下载' : '使用系统应用打开',
-                        () => external(ctx),
-                        c: blue,
-                      ),
+                      if (external != null)
+                        iconBtn(
+                          shouldDownload ? I.download : I.externalLink,
+                          shouldDownload ? '下载' : '使用系统应用打开',
+                          () => external(ctx),
+                          c: blue,
+                        ),
                     ],
                   ),
                 ),

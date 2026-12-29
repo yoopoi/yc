@@ -122,6 +122,20 @@ void main() {
     await temp.delete(recursive: true);
   });
 
+  test('a closed HTTPS listener recovers on the same network', () async {
+    await node.setActive(true);
+    final first = node.server!;
+    expect(node.hello['port'], first.port);
+    await first.close(force: true);
+    // Discovery may construct a hello between socket loss and the OS
+    // connectivity callback. It must not query a closed HttpServer.
+    expect(() => node.hello, returnsNormally);
+    await _until(() => node.server != null && node.server != first);
+    expect(node.hello['port'], node.server!.port);
+    expect(node.hello['port'], isPositive);
+    expect(node.active, isTrue);
+  });
+
   test('UDP bind retries automatically without replacing HTTPS', () async {
     node.receiverFailures = 1;
     await node.setActive(true);

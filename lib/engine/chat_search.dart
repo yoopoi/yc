@@ -92,7 +92,7 @@ extension ChatHistory on ChatStore {
     final more = hits.length > plan.limit;
     final page = hits.take(plan.limit);
     final rows = _db.select(
-      'SELECT * FROM messages WHERE seq IN (${List.filled(page.length, '?').join(',')})',
+      'SELECT * FROM chat_rows WHERE seq IN (${List.filled(page.length, '?').join(',')})',
       [for (final hit in page) hit.seq],
     );
     final bySeq = {for (final row in rows) row['seq']: row};
@@ -179,8 +179,18 @@ class _SearchQuery {
     if (device != null) {
       where('peer=?', [device]);
     } else {
+      // Across several peers, walking the per-peer history index forces
+      // SQLite to merge candidate lists, often scanning a whole conversation
+      // for each peer. A rowid walk can stop at the first complete page and
+      // keeps sparse matches sequential. Preserve selective partial indexes
+      // for favorites, recents and unfiltered attachment categories.
+      final global =
+          peers.length > 1 &&
+          !recent &&
+          category != 'favorites' &&
+          (category == 'all' || category == 'links' || search.isNotEmpty);
       where(
-        'peer IN (${List.filled(peers.length, '?').join(',')})',
+        '${global ? '+' : ''}peer IN (${List.filled(peers.length, '?').join(',')})',
         peers.toList(),
       );
     }
@@ -200,20 +210,13 @@ class _SearchQuery {
       case 'all':
         break;
       case 'links':
-        // Validate with precisely the same URL rules as the message renderer.
-        where(
-          "kind='text' AND (body LIKE '%http%' OR body LIKE '%www.%') AND has_link($_text)",
-        );
+        where("kind='text' AND (body LIKE '%http%' OR body LIKE '%www.%')");
       case 'favorites':
         where('favorite=1');
       case 'recent':
         where("kind='file' AND last_used IS NOT NULL");
-      case 'files':
-        where("kind='file'");
-      case 'media':
-        where("kind='file' AND file_type($_fileName) IN ('image','video')");
       default:
-        where("kind='file' AND file_type($_fileName)=?", [category]);
+        where("kind='file'");
     }
 
     if (search.isNotEmpty) {
@@ -233,7 +236,23 @@ class _SearchQuery {
           )
           ? 'unicode_lower'
           : 'lower';
-      where('instr($folding($field),?)>0', [search]);
+      final literal = folding == 'lower' && !RegExp('[a-z]').hasMatch(search);
+      if (literal) {
+        // Discard obvious misses without parsing JSON. Bodies with escapes
+        // must always go through the real field matcher (e.g. \u4f60).
+        where(r"(instr(body,?)>0 OR instr(body,'\')>0)", [search]);
+      }
+      final folded = literal ? field : '$folding($field)';
+      where('instr($folded,?)>0', [search]);
+    }
+    // Only cross the SQLite/Dart boundary for surviving rows.
+    switch (category) {
+      case 'links':
+        where('has_link($_text)');
+      case 'media':
+        where("file_type($_fileName) IN ('image','video')");
+      case 'image' || 'video' || 'document' || 'archive' || 'code':
+        where('file_type($_fileName)=?', [category]);
     }
     // A cursor is an exclusive keyset position scoped to these filters. It
     // carries no message content and remains valid if its last item is erased.

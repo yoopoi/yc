@@ -11,6 +11,69 @@ void main() {
   if (!Platform.isWindows) return;
   final binding = TestWidgetsFlutterBinding.ensureInitialized();
   final messenger = binding.defaultBinaryMessenger;
+  test('Windows capture and paste only stage the selected chat files', () async {
+    final profile = await Directory.systemTemp.createTemp('syncdesk-paste-');
+    final bridge = WindowsBridge(store: WindowsStore(directory: profile));
+    const channel = MethodChannel('syncdesk/native');
+    addTearDown(() async {
+      messenger.setMockMethodCallHandler(channel, null);
+      await bridge.close();
+      await profile.delete(recursive: true);
+    });
+    final dir = await Directory(
+      p.join(profile.path, 'Chats', 'Files', 'Import', 'a' * 64),
+    ).create(recursive: true);
+    final inputs = [
+      await File(p.join(profile.path, '照片.jpg')).writeAsString('photo'),
+      await File(p.join(profile.path, '录屏.mp4')).writeAsString('video'),
+    ];
+    final calls = <String>[];
+    final png = base64Decode(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNgYAAAAAMAASsJTYQAAAAASUVORK5CYII=',
+    );
+    var cancel = true;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call.method);
+      if (call.method == 'captureChat') {
+        expect(call.arguments, isNull);
+        return cancel ? Uint8List(0) : png;
+      }
+      if (call.method == 'paste') {
+        expect(call.arguments, 'chat');
+        return cancel ? <String>[] : [for (final f in inputs) f.path];
+      }
+      fail('unexpected action: ${call.method}');
+    });
+    final args = {'dir': dir.path};
+    await expectLater(
+      bridge.call('captureChat', {'dir': profile.path}),
+      throwsFormatException,
+    );
+    final link = await Link(
+      p.join(dir.parent.path, 'b' * 64),
+    ).create(profile.path);
+    await expectLater(
+      bridge.call('captureChat', {'dir': link.path}),
+      throwsFormatException,
+    );
+    await link.delete();
+    expect(calls, isEmpty);
+    expect(await bridge.call('captureChat', args), 0);
+    expect(await bridge.call('paste', args), 0);
+    expect(await dir.list().isEmpty, isTrue);
+    cancel = false;
+    expect(await bridge.call('captureChat', args), 1);
+    final image = await dir.list().single;
+    expect(p.extension(image.path), '.png');
+    expect(await File(image.path).readAsBytes(), png);
+    expect(await bridge.call('paste', args), 2);
+    for (final f in inputs) {
+      final copy = File(p.join(dir.path, p.basename(f.path)));
+      expect(await copy.readAsBytes(), await f.readAsBytes());
+    }
+    expect(calls, ['captureChat', 'paste', 'captureChat', 'paste']);
+  });
+
   test(
     'chat drag-out checks the entire selection and preserves equal basenames',
     () async {

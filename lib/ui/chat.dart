@@ -17,8 +17,10 @@ extension _Chat on _Workspace {
       return '等待同步新名称 · $label';
     }
     final draft = _chatDrafts[id];
-    if (id != here.device && draft != null && draft.trim().isNotEmpty) {
-      return '[草稿] $draft';
+    if (id != here.device && draft != null) {
+      final text = draft.input.text.trim();
+      if (text.isNotEmpty) return '[草稿] $text';
+      if (draft.items.isNotEmpty) return '[草稿] ${draft.items.length} 个附件';
     }
     if (message == null) return id == me['id'] ? '保存文字和文件' : '发送消息或文件';
     final mine = message['mine'] == true;
@@ -39,9 +41,7 @@ extension _Chat on _Workspace {
   }
 
   String _fingerprint(J d) {
-    if (!devices.any((p) => p['id'] != d['id'] && p['name'] == d['name'])) {
-      return '';
-    }
+    if (!_duplicateNames.contains(d['name'])) return '';
     final String id = d['id'];
     return (id.length > 6 ? id.substring(0, 6) : id).toUpperCase();
   }
@@ -231,54 +231,58 @@ extension _Chat on _Workspace {
                       child: empty(I.search, '没有匹配的会话', '试试设备名称或最新消息中的关键词。'),
                     ),
                   )
-                : ListView(
+                : ListView.builder(
                     padding: const EdgeInsets.symmetric(horizontal: 10),
-                    children: [
-                      for (final d in visible) _peerRow(d, summaries[d['id']]),
-                      if (peers.isEmpty && query.isEmpty)
-                        Hit(
-                          Padding(
-                            padding: const EdgeInsets.fromLTRB(12, 12, 8, 12),
-                            child: Row(
-                              children: [
-                                Container(
-                                  width: 42,
-                                  height: 42,
-                                  decoration: box(
-                                    color: mist,
-                                    r: 13,
-                                    border: paperMode,
-                                  ),
-                                  child: Icon(
-                                    I.monitorSmartphone,
-                                    color: blue,
-                                    size: 21,
-                                  ),
+                    itemCount:
+                        visible.length +
+                        (peers.isEmpty && query.isEmpty ? 1 : 0),
+                    itemBuilder: (_, index) {
+                      if (index < visible.length) {
+                        final d = visible[index];
+                        return _peerRow(d, summaries[d['id']]);
+                      }
+                      return Hit(
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(12, 12, 8, 12),
+                          child: Row(
+                            children: [
+                              Container(
+                                width: 42,
+                                height: 42,
+                                decoration: box(
+                                  color: mist,
+                                  r: 13,
+                                  border: paperMode,
                                 ),
-                                gap,
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      txt(
-                                        '连接另一台设备',
-                                        size: 14,
-                                        bold: true,
-                                        c: blue,
-                                      ),
-                                      const SizedBox(height: 4),
-                                      txt('配对后互发消息和文件', size: 13, c: sub),
-                                    ],
-                                  ),
+                                child: Icon(
+                                  I.monitorSmartphone,
+                                  color: blue,
+                                  size: 21,
                                 ),
-                                Icon(I.chevronRight, color: sub, size: 17),
-                              ],
-                            ),
+                              ),
+                              gap,
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    txt(
+                                      '连接另一台设备',
+                                      size: 14,
+                                      bold: true,
+                                      c: blue,
+                                    ),
+                                    const SizedBox(height: 4),
+                                    txt('配对后互发消息和文件', size: 13, c: sub),
+                                  ],
+                                ),
+                              ),
+                              Icon(I.chevronRight, color: sub, size: 17),
+                            ],
                           ),
-                          addDevice,
                         ),
-                    ],
+                        addDevice,
+                      );
+                    },
                   ),
           ),
         ],
@@ -501,12 +505,16 @@ class _ConversationState extends State<_Conversation> {
     'macOS' => '在 Finder 中显示',
     _ => '在文件管理器中查看',
   };
-  late final _input = TextEditingController(text: host._chatDrafts[peer]);
+  late final _draft = host._chatDrafts.putIfAbsent(peer, _ChatDraft.new);
+  TextEditingController get _input => _draft.input;
+  bool get _sending => _draft.sending;
+  bool _emojiOpen = false;
+  final _draftScroll = ScrollController();
+  void _dismissEmoji() => _showEmoji(false);
   final _focus = FocusNode();
   final _scroll = ScrollController();
   final _answering = <String>{};
   final _retrying = <String>{};
-  bool _pasting = false;
   bool _forwarding = false;
   bool _selecting = false, _selectionBusy = false;
   final _selectedIds = <String>{};
@@ -534,6 +542,7 @@ class _ConversationState extends State<_Conversation> {
   @override
   void initState() {
     super.initState();
+    host._chatRows = _messages;
     final request = host._nextLocation;
     if (request != null && request.$1 == peer) _anchor = request.$2;
     host._nextLocation = null;
@@ -543,17 +552,18 @@ class _ConversationState extends State<_Conversation> {
       _ready = false,
       _older = false,
       _again = false,
-      _sending = false,
       _jump = false;
   String? _error;
   Record? _lastSeen;
 
   @override
   void dispose() {
+    if (identical(host._chatRows, _messages)) host._chatRows = null;
     if (_library) host._libraryActive = false;
     _clearSelection();
     _dismissReceiverOverlay();
-    _input.dispose();
+    if (host._closeEmoji == _dismissEmoji) host._closeEmoji = null;
+    _draftScroll.dispose();
     _focus.dispose();
     _scroll.dispose();
     super.dispose();
@@ -709,43 +719,11 @@ class _ConversationState extends State<_Conversation> {
     }
   }
 
-  Future<void> _send(J data, {bool systemPicker = false}) async {
-    if (_sending) return;
-    final text = data['text'] as String?;
-    if (text != null && text.trim().isEmpty) return;
-    if (text != null && text.length > 8000) {
-      host.info('单条消息不能超过 8000 个字符');
-      return;
-    }
-    final drafts = host._chatDrafts;
-    final id = peer;
-    setState(() => _sending = true);
-    final result = await host.run(
-      systemPicker
-          ? 'chatImport'
-          : data['bytes'] != null
-          ? 'chatPasteSend'
-          : 'chatSend',
-      {'device': id, ...data},
-    );
-    if (result != null && text != null && drafts[id] == text) drafts.remove(id);
-    if (!mounted) return;
-    setState(() => _sending = false);
-    if (result == null || result['count'] == 0) return;
-    if (_input.text == text) _input.clear();
-    if (text != null) _focus.requestFocus();
-    if (_anchor != null) {
-      host._returnToLatest(peer);
-    } else {
-      await _fetch();
-      if (mounted && _scroll.hasClients) _scroll.jumpTo(0);
-    }
-  }
-
   Future<void> _files() async {
+    _showEmoji(false);
     _focus.unfocus();
     if (host.chatOnly) {
-      await _send({}, systemPicker: true);
+      await _addDraft('picker');
       return;
     }
     final system = await host.popup<bool>(
@@ -769,7 +747,7 @@ class _ConversationState extends State<_Conversation> {
     );
     if (!mounted || system == null) return;
     if (system) {
-      await _send({}, systemPicker: true);
+      await _addDraft('picker');
       return;
     }
     final picked = await Navigator.push<List<J>>(
@@ -1451,81 +1429,6 @@ class _ConversationState extends State<_Conversation> {
     );
   }
 
-  Future<void> _paste({Uint8List? inserted, String? mime}) async {
-    if (_pasting || _sending) return;
-    _pasting = true;
-    final source = peer;
-    final before = _input.value;
-    try {
-      final data = inserted != null
-          ? <String, dynamic>{
-              'bytes': inserted,
-              'name':
-                  '粘贴图片.${mime == 'image/jpeg' ? 'jpg' : mime?.split('/').last ?? 'png'}',
-            }
-          : await widget.call('chatPasteRead', {});
-      if (!mounted || peer != source) return;
-      if (data['text'] case final String str) {
-        if (before.text != _input.text) {
-          host.info('文字已更改，请重新粘贴');
-          return;
-        }
-        final range = before.selection.isValid
-            ? before.selection
-            : TextSelection.collapsed(offset: before.text.length);
-        final updated = before.text.replaceRange(range.start, range.end, str);
-        _input.value = TextEditingValue(
-          text: updated,
-          selection: TextSelection.collapsed(offset: range.start + str.length),
-        );
-        host._chatDrafts[peer] = updated;
-        _focus.requestFocus();
-        return;
-      }
-      final bytes = data['bytes'];
-      if (bytes is! Uint8List || bytes.isEmpty || data['name'] is! String) {
-        host.info('请先复制图片或文字');
-        return;
-      }
-      if (bytes.length > 12 * 1024 * 1024) {
-        host.info('图片超过 12 MiB，请改用附件发送');
-        return;
-      }
-      _focus.unfocus();
-      final save = await host.popup<bool>(
-        _local ? '保存到我的本地' : '发送给 ${host._chatName(peer)}',
-        (ctx, _) => ConstrainedBox(
-          constraints: const BoxConstraints(maxHeight: 330),
-          child: Image.memory(
-            bytes,
-            fit: BoxFit.contain,
-            cacheWidth: 880,
-            errorBuilder: (_, _, _) => txt('图片预览不可用', c: red),
-          ),
-        ),
-        footer: (ctx, _) => Row(
-          mainAxisAlignment: MainAxisAlignment.end,
-          children: [
-            iconBtn(I.x, '取消', () => Navigator.pop(ctx, false)),
-            iconBtn(
-              _local ? I.check : I.send,
-              _local ? '保存图片' : '发送图片',
-              () => Navigator.pop(ctx, true),
-              c: blue,
-            ),
-          ],
-        ),
-      );
-      if (mounted && peer == source && save == true) {
-        await _send({'bytes': bytes, 'name': data['name']});
-      }
-    } catch (e) {
-      if (mounted) host.info(errorText(e));
-    } finally {
-      _pasting = false;
-    }
-  }
-
   Widget _entryField(bool desktop, bool compact) => Focus(
     onKeyEvent: (_, event) {
       if (event is KeyDownEvent &&
@@ -1534,7 +1437,7 @@ class _ConversationState extends State<_Conversation> {
                   host._commandPressed) ||
               (event.logicalKey == LogicalKeyboardKey.insert &&
                   HardwareKeyboard.instance.isShiftPressed))) {
-        unawaited(_paste());
+        unawaited(_addDraft('paste'));
         return KeyEventResult.handled;
       }
       if (!_desktop ||
@@ -1562,7 +1465,7 @@ class _ConversationState extends State<_Conversation> {
                 label: '粘贴',
                 onPressed: () {
                   editable.hideToolbar();
-                  unawaited(_paste());
+                  unawaited(_addDraft('paste'));
                 },
               ),
           ],
@@ -1580,20 +1483,16 @@ class _ConversationState extends State<_Conversation> {
               onContentInserted: (content) {
                 final data = content.data;
                 if (data != null) {
-                  unawaited(_paste(inserted: data, mime: content.mimeType));
+                  unawaited(
+                    _addDraft('bytes', inserted: data, mime: content.mimeType),
+                  );
                 } else {
-                  unawaited(_paste());
+                  unawaited(_addDraft('paste'));
                 }
               },
             )
           : null,
-      onChanged: (value) {
-        if (value.isEmpty) {
-          host._chatDrafts.remove(peer);
-        } else {
-          host._chatDrafts[peer] = value;
-        }
-      },
+      onTap: () => _showEmoji(false),
       placeholder: _local ? '记录文字…' : '输入消息',
       placeholderStyle: style(15, sub),
       cursorColor: blue,
@@ -1616,7 +1515,11 @@ class _ConversationState extends State<_Conversation> {
     builder: (_, value, _) {
       final length = value.text.length;
       final over = length > 8000;
-      final ready = !_sending && !over && value.text.trim().isNotEmpty;
+      final ready =
+          !_sending &&
+          _draft.pending == 0 &&
+          !over &&
+          (value.text.trim().isNotEmpty || _draft.items.isNotEmpty);
       final foreground = ready ? onAccent : sub;
       final hint = over ? '消息超过 8000 个字符' : (_local ? '保存消息' : '发送消息');
       return hoverTip(
@@ -1668,77 +1571,88 @@ class _ConversationState extends State<_Conversation> {
     },
   );
 
-  Widget _composer(bool compact, double width) {
+  Widget _composer(bool compact, double width, double available) {
     final desktop = host.wide && !compact;
-    final attach = iconBtn(
-      I.paperclip,
-      _local ? '保存文件' : '发送文件',
-      _sending ? null : _files,
-      c: blue,
-      small: desktop,
-    );
+    final small = desktop || width < 400;
+    final tools = [
+      iconBtn(
+        _emojiOpen ? I.keyboard : I.smile,
+        _emojiOpen ? '收起表情' : '表情',
+        () => _showEmoji(!_emojiOpen, keyboard: _emojiOpen),
+        c: _emojiOpen ? blue : ink,
+        small: small,
+      ),
+      iconBtn(
+        I.paperclip,
+        '添加附件',
+        _sending ? null : _files,
+        small: small,
+        c: ink,
+      ),
+      if (!kIsWeb && const {'Windows', 'Android'}.contains(host.me['platform']))
+        iconBtn(
+          I.scissors,
+          '截图',
+          _sending || _draft.pending > 0 ? null : _capture,
+          small: small,
+          c: ink,
+        ),
+    ];
     final entry = _entryField(desktop, compact);
-    final paste = iconBtn(
-      I.clipboardPaste,
-      '粘贴图片或文字',
-      _sending ? null : () => _paste(),
-      small: desktop,
-      c: blue,
-    );
     final send = _sendControl(desktop);
-    final body = desktop
-        ? Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              entry,
-              Row(
-                children: [
-                  attach,
-                  if (!kIsWeb) paste,
-                  if (_desktop && width > 490)
-                    Expanded(
-                      child: ValueListenableBuilder(
-                        valueListenable: _input,
-                        builder: (_, value, _) => value.text.length >= 7600
-                            ? const SizedBox.shrink()
-                            : Align(
-                                alignment: Alignment.centerRight,
-                                child: Padding(
-                                  padding: const EdgeInsets.only(right: 14),
-                                  child: txt(
-                                    _local
-                                        ? 'Enter 保存  ·  Shift + Enter 换行'
-                                        : 'Enter 发送  ·  Shift + Enter 换行',
-                                    size: 11,
-                                    c: sub,
-                                  ),
-                                ),
-                              ),
-                      ),
-                    )
-                  else
-                    const Spacer(),
-                  _counter(),
-                  send,
-                ],
-              ),
-            ],
-          )
-        : Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  attach,
-                  if (!kIsWeb) paste,
-                  Expanded(child: entry),
-                  Padding(padding: const EdgeInsets.all(2), child: send),
-                ],
-              ),
-              Align(alignment: Alignment.centerRight, child: _counter()),
-            ],
-          );
+    final body = TextFieldTapRegion(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (_draft.items.isNotEmpty || _draft.pending > 0)
+            _attachmentStrip(compact),
+          if (desktop) ...[
+            entry,
+            Row(
+              children: [
+                ...tools,
+                const Spacer(),
+                if (_desktop && width > 500)
+                  ValueListenableBuilder(
+                    valueListenable: _input,
+                    builder: (_, value, _) => value.text.length >= 7600
+                        ? const SizedBox.shrink()
+                        : Padding(
+                            padding: const EdgeInsets.only(right: 14),
+                            child: txt(
+                              _local
+                                  ? 'Enter 保存  ·  Shift + Enter 换行'
+                                  : 'Enter 发送  ·  Shift + Enter 换行',
+                              size: 11,
+                              c: sub,
+                            ),
+                          ),
+                  ),
+                _counter(),
+                send,
+              ],
+            ),
+          ] else ...[
+            Row(
+              children: [
+                ...tools,
+                Expanded(child: entry),
+                Padding(padding: const EdgeInsets.all(2), child: send),
+              ],
+            ),
+            Align(alignment: Alignment.centerRight, child: _counter()),
+          ],
+          if (_emojiOpen)
+            _EmojiPanel(
+              height: (available * .34).clamp(118, 222),
+              onPick: (symbol) {
+                _draft.insert(symbol);
+                if (_desktop) _focus.requestFocus();
+              },
+            ),
+        ],
+      ),
+    );
     return AnimatedBuilder(
       animation: _focus,
       builder: (_, child) => Container(
@@ -1777,7 +1691,12 @@ class _ConversationState extends State<_Conversation> {
         ),
         child: child,
       ),
-      child: body,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxHeight: (available - (compact ? 88 : 154)).clamp(50, 620),
+        ),
+        child: SingleChildScrollView(reverse: true, child: body),
+      ),
     );
   }
 
@@ -1823,8 +1742,8 @@ class _ConversationState extends State<_Conversation> {
           KeyedSubtree(
             key: const ValueKey('chat-library-open'),
             child: iconBtn(
-              I.folderOpen,
-              '聊天文件',
+              I.history,
+              '聊天记录',
               () => _toggleLibrary(true),
               small: width < 390,
             ),
@@ -1873,7 +1792,7 @@ class _ConversationState extends State<_Conversation> {
               if (_selecting)
                 _selectionActions(width)
               else
-                _composer(compact, width),
+                _composer(compact, width, constraints.maxHeight),
             ],
           ),
         ),

@@ -35,7 +35,9 @@ extension DeskMcp on Desk {
           'devices': [for (final key in _mcpKeys) _mcpDevice(key)],
         };
       case 'syncdesk_list_chats':
-        final latest = {for (final row in _store.summaries()) row['peer']: row};
+        final latest = {
+          for (final row in _presentPage(_store.summaries())) row['peer']: row,
+        };
         return {
           'chats': [
             for (final key in _mcpKeys)
@@ -63,7 +65,7 @@ extension DeskMcp on Desk {
         final page = rows.skip(more ? 1 : 0);
         return {
           'device': _mcpAlias(key),
-          'messages': [for (final row in page) _mcpMessage(row)],
+          'messages': [for (final row in _presentPage(page)) _mcpMessage(row)],
           'hasMore': more,
           'nextBefore': more ? page.first['id'] : null,
         };
@@ -150,8 +152,7 @@ extension DeskMcp on Desk {
     return n;
   }
 
-  Json _mcpMessage(Json entry, {bool summary = false}) {
-    final row = _present(entry);
+  Json _mcpMessage(Json row, {bool summary = false}) {
     return {
       for (final key in const [
         'id',
@@ -248,7 +249,9 @@ extension DeskMcp on Desk {
             ? (await _chatRpc('chatSend', key, {'text': text}))['id']
             : await _sendAttachment(key, batch, file.$2, dropped: file.$1);
         result['id'] = token;
-        result['state'] = _present(_store.get(token, key)!)['state'];
+        result['state'] = _presentPage([
+          _store.get(token, key)!,
+        ]).single['state'];
         result['queued'] = !_mcpOnline(key);
       } catch (error) {
         result.addAll({'state': 'error', 'error': message(error)});

@@ -86,7 +86,7 @@ class _App {
           };
         }
         final category = a['category'];
-        if (category == 'all') {
+        if (category == 'all' && a['device'] != self) {
           return {
             'messages': [note('latest', '最新记录')],
             'cursor': 'next-page',
@@ -276,7 +276,8 @@ void main() {
     (t) async {
       final app = await _start(t, 320, library: true);
       expect(app.sent('chatSearch').last['device'], app.self);
-      expect(app.sent('chatSearch').last['category'], 'files');
+      expect(find.text('聊天记录'), findsOneWidget);
+      expect(app.sent('chatSearch').last['category'], 'all');
       await _tap(t, _key('library-favorite-first'));
       expect(app.favorites, {'first'});
       await _tap(t, _key('library-category-favorites'));

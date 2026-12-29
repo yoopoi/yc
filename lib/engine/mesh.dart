@@ -102,12 +102,15 @@ abstract class Mesh {
   int pinUntil = 0, attempts = 0;
   bool active = false;
   HttpServer? server;
+  int? _boundPort;
   LanDiscovery? _discovery;
   Timer? _discoveryRetry;
   int _discoveryFailures = 0;
   Timer? _networkEvent;
   bool _refreshRequested = false;
-  final _linkServers = <String, HttpServer>{};
+  // Android can close a listener before reporting the lost Wi-Fi interface.
+  // Reading address or port on that socket would throw even from a heartbeat.
+  final _linkServers = <String, ({HttpServer server, String address})>{};
   final _linkProbes = <String>{};
   Timer? _clock;
   int _cadence = 0;
@@ -166,7 +169,7 @@ abstract class Mesh {
   // An old listener or a late result must not modify a new network session.
   int _generation = 0;
   int _lifecycle = 0;
-  String _networkSignature = '';
+  String? _networkSignature;
   final _directPorts = <String, Map<String, int>>{};
   final _lastDirect = <String, (String, int)>{};
   final _seen = <String, int>{};
@@ -216,7 +219,7 @@ abstract class Mesh {
     'id': id,
     'name': name,
     'platform': platform,
-    'port': server?.port ?? port,
+    'port': _boundPort ?? port,
   };
   Future<void> _writer = Future.value();
   Future<void> persist() {
@@ -309,6 +312,7 @@ abstract class Mesh {
     _tick = 0;
     final old = server;
     server = null;
+    _boundPort = null;
     for (final client in _clients.values) {
       client.close(force: true);
     }
@@ -317,8 +321,8 @@ abstract class Mesh {
       peer['online'] = false;
     }
     await old?.close(force: true);
-    for (final listener in links) {
-      await listener.close(force: true);
+    for (final link in links) {
+      await link.server.close(force: true);
     }
   }
 
@@ -429,9 +433,19 @@ abstract class Mesh {
           await next.close(force: true);
           return;
         }
-        server = next
-          ..idleTimeout = const Duration(seconds: 20)
-          ..listen(_receive, onError: (_) {});
+        _boundPort = next.port;
+        server = next;
+        next.idleTimeout = const Duration(seconds: 20);
+        next.listen(
+          _receive,
+          onError: (_) {},
+          onDone: () {
+            if (!identical(server, next)) return;
+            server = null;
+            _boundPort = null;
+            networkChanged();
+          },
+        );
         warning = null;
         if (!testing) {
           await _listenOnLinks(cards, current);
@@ -595,7 +609,7 @@ abstract class Mesh {
       if (link != null || source != null) {
         c.connectionFactory = (uri, _, _) => _boundConnection(
           uri,
-          link?.address.address ?? source!,
+          link?.address ?? source!,
           (cert) => fingerprint(cert.der) == key,
           destination: link == null ? null : host,
         );

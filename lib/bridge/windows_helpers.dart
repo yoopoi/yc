@@ -24,9 +24,16 @@ final class WindowsHelpers {
   _Reader? _active;
   final _thumbnails = <_Reader>{};
 
-  Future<dynamic> clipboard(Json? payload) async {
+  Future<dynamic> clipboard(Json? payload) => _clipboard(payload);
+
+  // The local paste command returns binary PNG over the pipe. Keep the smaller
+  // JSON/base64 limits for network clipboard requests completely separate.
+  Future<Uint8List> chatImage(int sequence) async =>
+      await _clipboard(null, imageSequence: sequence) as Uint8List;
+
+  Future<dynamic> _clipboard(Json? payload, {int? imageSequence}) async {
     if (_clipboardBusy) throw const FormatException('剪贴板正在使用，请稍后重试');
-    const maximum = 18 * 1024 * 1024;
+    final maximum = (imageSequence == null ? 18 : 68) * 1024 * 1024;
     final data = payload == null ? null : utf8.encode(jsonEncode(payload));
     if (data != null && data.length > maximum) {
       throw const FormatException('剪贴板内容过大，请直接发送文件');
@@ -36,7 +43,11 @@ final class WindowsHelpers {
     try {
       final process = child = await Process.start(
         p.join(_bin, 'clipboard.exe'),
-        data == null ? ['read'] : ['write', _profile.path],
+        imageSequence != null
+            ? ['chat-image', imageSequence.toString()]
+            : data == null
+            ? ['read']
+            : ['write', _profile.path],
       );
       unawaited(process.stderr.drain<void>());
       Future<dynamic> exchange() async {
@@ -49,7 +60,16 @@ final class WindowsHelpers {
           }
           buffer.add(chunk);
         }
-        if (await process.exitCode != 0) throw const FormatException();
+        final code = await process.exitCode;
+        if (imageSequence != null) {
+          if (code == 2) throw const FormatException('图片过大，请使用文件发送');
+          if (code == 3) throw const FormatException('剪贴板刚刚改变，请重试');
+          if (code != 0 || buffer.isEmpty) {
+            throw const FormatException('读取图片失败，请重新复制');
+          }
+          return buffer.takeBytes();
+        }
+        if (code != 0) throw const FormatException();
         return jsonDecode(utf8.decode(buffer.takeBytes()));
       }
 

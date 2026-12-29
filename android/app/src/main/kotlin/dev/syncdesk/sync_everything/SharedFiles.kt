@@ -79,6 +79,12 @@ internal class SharedFiles(private val context: Context) {
         return file
     }
 
+    // Screenshots must never be captured into the folder shared with peers.
+    fun captureFolder(path: String): File {
+        require(path.startsWith(chatRoot.path + "/"))
+        return transferPath(path, importing = true).also { require(it.isDirectory) }
+    }
+
     private val forbidden = Regex("""[<>:"/\\|?*\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]""")
     private val reserved = Regex("""^(con|prn|aux|nul|com\d|lpt\d)(\.|$)""", RegexOption.IGNORE_CASE)
 
@@ -88,7 +94,7 @@ internal class SharedFiles(private val context: Context) {
         !name.startsWith(".syncdesk-", ignoreCase = true) &&
         !reserved.containsMatchIn(name) && !forbidden.containsMatchIn(name)
 
-    fun grantedName(uri: Uri): String {
+    fun grantedName(uri: Uri, mimeHint: String? = null): String {
         require(uri.scheme == "content")
         require(uri.authority == authority || context.checkUriPermission(
             uri, Process.myPid(), Process.myUid(), Intent.FLAG_GRANT_READ_URI_PERMISSION
@@ -98,18 +104,28 @@ internal class SharedFiles(private val context: Context) {
                 if (it.moveToFirst()) it.getString(0) else null
             }
         }.getOrNull()
-        if (requested != null && validImportName(requested)) return requested
-        val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(resolver.getType(uri))
+        val valid = requested?.takeIf { validImportName(it) }
+        if (valid != null && valid.lastIndexOf('.') > 0) return valid
+        val mime = runCatching { resolver.getType(uri) }.getOrNull() ?: mimeHint
+        val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
+        // Some camera/gallery providers offer a bare name with only a MIME type.
+        if (valid != null) {
+            if (ext != null && (mime?.startsWith("image/") == true || mime?.startsWith("video/") == true)) {
+                val withExtension = "$valid.$ext"
+                if (validImportName(withExtension)) return withExtension
+            }
+            return valid
+        }
         return "导入-${UUID.randomUUID()}.${ext ?: "bin"}"
     }
 
-    fun ingest(path: String, uris: List<Uri>): Int {
+    fun ingest(path: String, uris: List<Uri>, mimeHint: String? = null): Int {
         val dir = transferPath(path, importing = true)
         require(dir.isDirectory)
         var count = 0
         for (uri in uris.distinct()) {
             try {
-                val name = grantedName(uri)
+                val name = grantedName(uri, mimeHint)
                 val dot = name.lastIndexOf('.').takeIf { it > 0 } ?: name.length
                 resolver.openInputStream(uri)?.use { input ->
                     for (index in 0..9999) {

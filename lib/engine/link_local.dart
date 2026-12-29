@@ -136,8 +136,7 @@ extension _LinkLocal on Mesh {
   Iterable<String> _windowsHints(String ip) =>
       cachedLinkCandidates(ip, networks, {
         for (final entry in _linkServers.entries)
-          if (addresses.contains(entry.key))
-            entry.key: entry.value.address.address,
+          if (addresses.contains(entry.key)) entry.key: entry.value.address,
       }, windowsLinkHint);
 
   List<String> _savedLinks(String key) {
@@ -147,11 +146,11 @@ extension _LinkLocal on Mesh {
     }
     return trustedLinkCandidates(record, [
       for (final entry in _linkServers.entries)
-        if (addresses.contains(entry.key)) entry.value.address.address,
+        if (addresses.contains(entry.key)) entry.value.address,
     ]);
   }
 
-  HttpServer? _linkFor(String host) {
+  ({HttpServer server, String address})? _linkFor(String host) {
     final zone = host.indexOf('%');
     if (zone <= 0) return null;
     final index = int.tryParse(host.substring(zone + 1));
@@ -162,8 +161,7 @@ extension _LinkLocal on Mesh {
     return _linkServers.values
         .where(
           (listener) =>
-              listener.address.address.endsWith('%$index') &&
-              listener.address.address != host,
+              listener.address.endsWith('%$index') && listener.address != host,
         )
         .firstOrNull;
   }
@@ -171,7 +169,7 @@ extension _LinkLocal on Mesh {
   String _remoteLink(InternetAddress remote, String local) {
     final listener = _linkServers[local];
     if (listener == null) throw const FormatException('连接已变更');
-    final index = int.parse(listener.address.address.split('%').last);
+    final index = int.parse(listener.address.split('%').last);
     final host = scopedLinkAddress(remote.address.split('%').first, index);
     if (host == null) throw const FormatException('来源地址不可用');
     return host;
@@ -193,9 +191,20 @@ extension _LinkLocal on Mesh {
           await listener.close(force: true);
           return;
         }
-        _linkServers[ip] = listener
-          ..idleTimeout = const Duration(seconds: 20)
-          ..listen((q) => _receive(q, link: ip), onError: (_) {});
+        _linkServers[ip] = (server: listener, address: address);
+        listener.idleTimeout = const Duration(seconds: 20);
+        listener.listen(
+          (q) => _receive(q, link: ip),
+          onError: (_) {},
+          onDone: () {
+            // Ignore intentional teardown and callbacks from a previous binding.
+            if (!identical(_linkServers[ip]?.server, listener)) return;
+            _linkServers.remove(ip);
+            // A fast rejoin can give us exactly the same addresses and zone.
+            _networkSignature = null;
+            networkChanged();
+          },
+        );
       } on SocketException {
         // One disabled or disappearing interface must not affect the others.
       } on ArgumentError {
@@ -214,7 +223,7 @@ extension _LinkLocal on Mesh {
         _linkProbes.length >= 4) {
       return;
     }
-    final index = int.tryParse(listener.address.address.split('%').last);
+    final index = int.tryParse(listener.address.split('%').last);
     if (index == null) return;
     final host = scopedLinkAddress(announcement['link6'], index);
     if (host == null || _linkFor(host) != listener || !_linkProbes.add(host)) {

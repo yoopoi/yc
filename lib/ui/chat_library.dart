@@ -43,6 +43,7 @@ const _historyKinds = {
   'favorites': '收藏',
 };
 const _libraryKinds = {
+  'all': '全部',
   'files': '全部文件',
   'media': '图片与视频',
   'document': '文档',
@@ -62,7 +63,8 @@ class _ChatLibraryState extends State<_ChatLibrary> {
   late final _text = TextEditingController(text: widget.initialQuery);
   final _focus = FocusNode();
   final _scroll = ScrollController();
-  late String _category = _global ? 'all' : 'files';
+  String _category = 'all';
+  late String _committed = widget.initialQuery;
   String? _device;
   _HistoryDates? _dates;
   bool _grid = false;
@@ -79,6 +81,10 @@ class _ChatLibraryState extends State<_ChatLibrary> {
   @override
   void initState() {
     super.initState();
+    _text.addListener(() {
+      if (_composing(_text) || _text.text == _committed) return;
+      _change(() => _committed = _text.text, typing: true);
+    });
     if (!_global) {
       _previousBack = host._cancelMessageSelection;
       host._cancelMessageSelection = _back;
@@ -99,7 +105,7 @@ class _ChatLibraryState extends State<_ChatLibrary> {
   }
 
   void _back() {
-    if (_busy) return;
+    if (_busy || _composing(_text)) return;
     if (_selecting) {
       setState(_endSelection);
     } else {
@@ -118,7 +124,7 @@ class _ChatLibraryState extends State<_ChatLibrary> {
       _cursor = _error = null;
       _loading = true;
     });
-    if (typing && _text.text.isNotEmpty) {
+    if (typing && _committed.isNotEmpty) {
       _debounce = Timer(const Duration(milliseconds: 210), _load);
     } else {
       _load();
@@ -135,7 +141,7 @@ class _ChatLibraryState extends State<_ChatLibrary> {
       });
     }
     final range = _dates;
-    final query = _text.text.trim();
+    final query = _committed.trim();
     final filter = <String, dynamic>{
       'device': ?(widget.peer ?? _device),
       if (query.isNotEmpty) 'query': query,
@@ -577,7 +583,7 @@ class _ChatLibraryState extends State<_ChatLibrary> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  txt(_global ? '全局搜索' : '聊天文件', bold: true, size: 17),
+                  txt(_global ? '全局搜索' : '聊天记录', bold: true, size: 17),
                   if (!_global)
                     txt(host._chatName(widget.peer!), size: 12, c: sub),
                 ],
@@ -630,9 +636,15 @@ class _ChatLibraryState extends State<_ChatLibrary> {
               focusNode: _focus,
               autofocus: _global,
               textInputAction: TextInputAction.search,
-              onChanged: (_) => _change(() {}, typing: true),
-              onSubmitted: (_) => _load(),
-              placeholder: _global ? '搜索历史消息或文件名' : '在${types[_category]}中搜索',
+              keyboardType: TextInputType.text,
+              onEditingComplete: () {
+                if (_composing(_text)) return;
+                _focus.unfocus();
+                _load();
+              },
+              placeholder: _global || _category == 'all'
+                  ? '搜索历史消息或文件名'
+                  : '在${types[_category]}中搜索',
               placeholderStyle: style(13, sub),
               style: style(14),
               decoration: box(color: mist, r: 9, border: paperMode),
@@ -641,15 +653,9 @@ class _ChatLibraryState extends State<_ChatLibrary> {
                 padding: const EdgeInsets.only(left: 12),
                 child: Icon(I.search, size: 16, color: sub),
               ),
-              suffix: _text.text.isEmpty
+              suffix: _committed.isEmpty
                   ? null
-                  : _icon(
-                      'clear',
-                      I.x,
-                      '清空搜索',
-                      () => _change(_text.clear),
-                      small: true,
-                    ),
+                  : _icon('clear', I.x, '清空搜索', _text.clear, small: true),
             ),
           ),
           tiny,
@@ -768,7 +774,7 @@ class _ChatLibraryState extends State<_ChatLibrary> {
   /// Show a bounded excerpt around it without splitting a UTF-16 surrogate.
   Widget _title(J row) {
     String source = row['kind'] == 'file' ? row['name'] : row['text'];
-    final query = _text.text.trim();
+    final query = _committed.trim();
     if (_category == 'links' && query.isEmpty) {
       final first = chatLinks(source).firstOrNull;
       if (first != null) source = first.url;
@@ -1004,11 +1010,11 @@ class _ChatLibraryState extends State<_ChatLibrary> {
       );
     }
     final active =
-        _text.text.trim().isNotEmpty || _device != null || _dates != null;
+        _committed.trim().isNotEmpty || _device != null || _dates != null;
     final hint = active
         ? '没有符合条件的消息'
         : switch (_category) {
-            'recent' => '打开的聊天文件会显示在这里',
+            'recent' => '最近打开的附件会显示在这里',
             'favorites' => '收藏后的消息和文件会显示在这里',
             'links' => '还没有分享过链接',
             'all' => '暂无聊天记录',
@@ -1027,10 +1033,11 @@ class _ChatLibraryState extends State<_ChatLibrary> {
             I.x,
             '清空筛选',
             () => _change(() {
+              _committed = '';
               _text.clear();
               _dates = null;
               _device = null;
-              _category = _global ? 'all' : 'files';
+              _category = 'all';
             }),
             compact: true,
           ),
@@ -1103,7 +1110,7 @@ class _ChatLibraryState extends State<_ChatLibrary> {
   }
 
   void _focusSearch() {
-    if (_selecting) return;
+    if (_selecting || _composing(_text)) return;
     _focus.requestFocus();
     _text.selection = TextSelection(
       baseOffset: 0,

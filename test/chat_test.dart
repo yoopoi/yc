@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -14,12 +15,27 @@ class _Endpoint extends Desk {
 
   bool loseNextAck = false;
   bool failNextAck = false;
+  Completer<void>? holdDownloads;
+  bool loseReceipts = false;
+  int fullInboxResponses = 0;
   final posts = <String>[];
   final downloads = <(String, String, String)>[];
 
   @override
   Future<Json> remote(String key, String op, [Json? args]) async {
-    final result = await super.remote(key, op, args);
+    if (op == 'version') await holdDownloads?.future;
+    if (op == 'receipt' && loseReceipts) {
+      throw const SocketException('模拟断网');
+    }
+    final Json result;
+    try {
+      result = await super.remote(key, op, args);
+    } on FormatException catch (e) {
+      if (op == 'offer' && e.message == '对方有太多未处理的请求') {
+        fullInboxResponses++;
+      }
+      rethrow;
+    }
     if (op == 'chat') {
       posts.add(args!['id']);
       if (failNextAck) {
@@ -197,6 +213,16 @@ Future<void> _until(String event, Future<bool> Function() ready) async {
     await Future<void>.delayed(const Duration(milliseconds: 30));
   }
 }
+
+Json _fileOffer(Json row) => {
+  'chat': true,
+  'receipt': row['id'],
+  'name': row['name'],
+  'path': row['name'],
+  'size': row['size'],
+  'time': row['time'],
+  'dir': false,
+};
 
 void main() {
   late Directory sandbox;
@@ -837,6 +863,218 @@ void main() {
       }
     },
   );
+
+  test(
+    'queued chat copies survive a long outage before the first byte',
+    () async {
+      for (var i = 0; i < 5; i++) {
+        await File(p.join(a.shared.path, '$i.txt')).writeAsString('第 $i 个');
+      }
+      final gate = c.desk.holdDownloads = Completer<void>();
+      c.desk.loseReceipts = true;
+      try {
+        await a.sendFiles(c, await a.desk.entries(a.id, ''));
+        final tasks = a.desk.settings['transfers'] as List;
+        await _until(
+          'all five offers acknowledged',
+          () async =>
+              tasks.length == 5 && tasks.every((t) => t['sent'] == true),
+        );
+        final incoming = (await c.desk.snapshot())['tasks'] as List;
+        expect(incoming.where((t) => t['state'] == 'waiting'), hasLength(2));
+        await a.desk.setActive(false);
+        for (final t in tasks) {
+          t['sentAt'] = now - const Duration(minutes: 11).inMilliseconds;
+        }
+        await a.restart();
+        expect(
+          (await a.messages(c)).where((m) => m['state'] == 'error'),
+          isEmpty,
+        );
+        await a.reconnect(c);
+      } finally {
+        c.desk.loseReceipts = false;
+        gate.complete();
+      }
+      await _until(
+        'five complete chat attachments',
+        () async =>
+            (await a.messages(c)).every((m) => m['state'] == 'complete'),
+      );
+      expect(a.desk.downloads, hasLength(5));
+      expect((await c.messages(a)).map((m) => m['id']).toSet(), hasLength(5));
+    },
+  );
+
+  test(
+    'a full manual inbox queues the next batch without granting it',
+    () async {
+      for (var i = 0; i < 42; i++) {
+        await File(p.join(a.shared.path, '$i.dat')).writeAsString('附件 $i');
+      }
+      final files = await a.desk.entries(a.id, '');
+      await a.sendFiles(b, files.take(40).toList());
+      await _until(
+        '40 manual offers',
+        () async => (await b.messages(a)).length == 40,
+      );
+      final first = await b.messages(a);
+      final next = files.skip(40).toList();
+      await a.sendFiles(b, next);
+      await _until(
+        'the full inbox response',
+        () async => a.desk.fullInboxResponses > 0,
+      );
+      expect((await b.desk.snapshot())['offers'], hasLength(40));
+      expect(
+        (await a.messages(b)).where((m) => m['state'] == 'error'),
+        isEmpty,
+      );
+      expect(a.desk.downloads, isEmpty);
+
+      await b.answer(first[0], false);
+      await _until(
+        'one invitation replaces the declined one',
+        () async => (await b.messages(a)).length == 41,
+      );
+      expect((await b.messages(a)).last['name'], next.first['name']);
+      expect((await b.desk.snapshot())['offers'], hasLength(40));
+      expect(a.desk.downloads, isEmpty);
+
+      await b.answer(first[1], true);
+      await _until(
+        'the last invitation and only one approved download',
+        () async {
+          final rows = await b.messages(a);
+          return rows.length == 42 && rows[1]['state'] == 'complete';
+        },
+      );
+      final received = await b.messages(a);
+      expect(received.where((m) => m['offer'] != null), hasLength(40));
+      expect(received.map((m) => m['id']).toSet(), hasLength(42));
+      expect(received.last['name'], next.last['name']);
+      expect(a.desk.downloads.single.$3, first[1]['name']);
+      expect(
+        (await a.messages(b)).where((m) => m['state'] == 'error'),
+        isEmpty,
+      );
+    },
+  );
+
+  test('manual approval during an outage survives invitation expiry', () async {
+    for (final name in ['同意', '过期']) {
+      await File(p.join(a.shared.path, name)).writeAsString(name);
+    }
+    final gate = b.desk.holdDownloads = Completer<void>();
+    b.desk.loseReceipts = true;
+    try {
+      await a.sendFiles(b, await a.desk.entries(a.id, ''));
+      final tasks = a.desk.settings['transfers'] as List;
+      await _until(
+        'two manual offers acknowledged',
+        () async => tasks.length == 2 && tasks.every((t) => t['sent'] == true),
+      );
+      final pending = await b.messages(a);
+      await a.desk.setActive(false);
+      await b.answer(pending.singleWhere((m) => m['name'] == '同意'), true);
+      final before = now - const Duration(minutes: 11).inMilliseconds;
+      b.desk.settings['offers'].single['at'] = before;
+      for (final task in tasks) {
+        task['sentAt'] = before;
+      }
+      await a.restart();
+      await a.reconnect(b);
+      await _until('approval status after reconnect', () async {
+        final rows = await a.messages(b);
+        return rows.singleWhere((m) => m['name'] == '同意')['state'] ==
+                'running' &&
+            rows.singleWhere((m) => m['name'] == '过期')['state'] == 'error';
+      });
+      expect((await b.desk.snapshot())['offers'], isEmpty);
+      expect(await b.messages(a), hasLength(2));
+    } finally {
+      b.desk.loseReceipts = false;
+      gate.complete();
+    }
+    await _until(
+      'only the approved attachment completes',
+      () async => (await a.messages(b)).any((m) => m['state'] == 'complete'),
+    );
+    expect(a.desk.downloads.single.$3, '同意');
+  });
+
+  test('a replay repairs an interrupted inbox commit exactly once', () async {
+    const name = '重试.txt';
+    await File(p.join(a.shared.path, name)).writeAsString('原始内容');
+    await a.sendFiles(b, await a.desk.entries(a.id, ''));
+    await _until('manual offer', () async => (await b.messages(a)).isNotEmpty);
+    final row = (await b.messages(a)).single;
+    final offer = _fileOffer(row);
+
+    // Keep SQLite intact and restore the settings snapshot from just before
+    // the offer was persisted, as would happen after a process kill.
+    await b.desk.stop();
+    final saved = jsonDecode(b.saved!) as Json;
+    saved['offers'] = [];
+    b.saved = jsonEncode(saved);
+    await b.start();
+    await b.reconnect(a);
+    await b.desk.call('autoReceive', {'device': a.id, 'enabled': true});
+    expect((await b.messages(a)).single['offer'], isNull);
+    await expectLater(
+      a.desk.remote(b.id, 'offer', {...offer, 'size': 0}),
+      throwsFormatException,
+    );
+    await Future.wait([
+      a.desk.remote(b.id, 'offer', offer),
+      a.desk.remote(b.id, 'offer', offer),
+    ]);
+    await _until(
+      'orphan repaired',
+      () async =>
+          (await b.messages(a)).single['state'] == 'complete' &&
+          (await a.messages(b)).single['state'] == 'complete',
+    );
+    await b.desk.call('clearTasks');
+    final response = await a.desk.remote(b.id, 'offer', offer);
+    expect(response['state'], 'complete');
+    expect((await b.desk.snapshot())['tasks'], isEmpty);
+    expect(a.desk.downloads, hasLength(1));
+    expect(await b.received(a, row).readAsString(), '原始内容');
+  });
+
+  test('a repeated offer cannot alter metadata or reverse direction', () async {
+    const name = '文件.dat';
+    await File(p.join(a.shared.path, name)).writeAsString('保留');
+    await a.sendFiles(b, await a.desk.entries(a.id, ''));
+    await _until('pending offer', () async => (await b.messages(a)).isNotEmpty);
+    final row = (await b.messages(a)).single;
+    final offer = _fileOffer(row);
+    for (final patch in [
+      {'name': '修改.dat', 'path': '修改.dat'},
+      {'size': 0},
+      {'time': 0},
+      {'chat': false},
+    ]) {
+      await expectLater(
+        a.desk.remote(b.id, 'offer', {...offer, ...patch}),
+        throwsFormatException,
+      );
+    }
+    await expectLater(
+      b.desk.remote(a.id, 'offer', offer),
+      throwsFormatException,
+    );
+    final foreign = await c.desk.remote(a.id, 'offer', {
+      ...offer,
+      'checkOnly': true,
+    });
+    expect(foreign['state'], 'error');
+    expect(await a.messages(c), isEmpty);
+    expect((await b.messages(a)).single['offer'], row['offer']);
+    expect((await a.messages(b)).single['mine'], isTrue);
+    expect(await a.received(b, row).readAsString(), '保留');
+  });
 
   test(
     'only the intended peer can download chat attachments and the receiver explicitly accepts each one',

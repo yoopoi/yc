@@ -20,6 +20,7 @@ class ChatStore {
   final Directory root;
   late String _base;
   Database? _connection;
+  PreparedStatement? _insert, _releaseDraft, _update;
   Database get _db => _connection ?? (throw StateError('聊天数据库未打开'));
 
   Future<void> open() async {
@@ -69,19 +70,27 @@ class ChatStore {
           UNIQUE(owner, token, name)
         ) STRICT;
 
-        -- Snapshot polling should only touch the newest row per conversation
-        -- and the unread index, even for large archived histories.
+        -- Private, unpublished copies. Never indexed as messages or shown in
+        -- conversation summaries. Token names are generated locally.
+        CREATE TABLE IF NOT EXISTS chat_drafts (
+          owner TEXT NOT NULL,
+          token TEXT PRIMARY KEY,
+          name TEXT NOT NULL
+        ) STRICT;
+
+        -- Snapshot polling only touches the newest row per conversation.
         CREATE TABLE IF NOT EXISTS conversations (
           peer TEXT PRIMARY KEY,
-          latest INTEGER NOT NULL
+          latest INTEGER NOT NULL,
+          read_through INTEGER NOT NULL DEFAULT 0,
+          unread INTEGER NOT NULL DEFAULT 0
         ) WITHOUT ROWID;
-        CREATE TRIGGER IF NOT EXISTS advance_chat AFTER INSERT ON messages
-        BEGIN
-          INSERT INTO conversations(peer, latest) VALUES (NEW.peer, NEW.seq)
-          ON CONFLICT(peer) DO UPDATE SET latest=excluded.latest;
-        END;
       ''');
+      // A read cursor avoids rewriting an entire backlog on the Flutter
+      // isolate the first time a conversation is opened. Pre-upgrade per-row
+      // receipts and messages which arrive already read remain authoritative.
       _connection = db;
+      _initializeReceipts(db);
       _initializeSearch();
       await _cleanAttachments(db);
     } catch (_) {
@@ -91,7 +100,62 @@ class ChatStore {
     }
   }
 
+  void _initializeReceipts(Database db) {
+    final columns = db
+        .select('PRAGMA table_info(conversations)')
+        .map((row) => row['name'])
+        .toSet();
+    if (!columns.contains('unread')) {
+      _transaction(() {
+        if (!columns.contains('read_through')) {
+          db.execute(
+            'ALTER TABLE conversations ADD COLUMN read_through INTEGER NOT NULL DEFAULT 0',
+          );
+        }
+        db.execute('''
+          ALTER TABLE conversations ADD COLUMN unread INTEGER NOT NULL DEFAULT 0;
+          UPDATE conversations SET unread=(
+            SELECT COUNT(*) FROM messages m
+            WHERE m.peer=conversations.peer AND m.mine=0 AND m.is_read=0
+            AND m.seq>conversations.read_through
+          );
+          DROP TRIGGER IF EXISTS advance_chat;
+        ''');
+      });
+    }
+    // The triggers share each write transaction. A replay ignored by the
+    // unique constraint and a rolled-back import cannot inflate the badge.
+    db.execute('''
+        CREATE TRIGGER IF NOT EXISTS advance_chat AFTER INSERT ON messages
+        BEGIN
+          INSERT INTO conversations(peer, latest, unread)
+          VALUES (NEW.peer, NEW.seq, NEW.mine=0 AND NEW.is_read=0)
+          ON CONFLICT(peer) DO UPDATE SET
+            latest=excluded.latest, unread=unread+excluded.unread;
+        END;
+        CREATE TRIGGER IF NOT EXISTS remove_unread AFTER DELETE ON messages
+        WHEN OLD.mine=0 AND OLD.is_read=0
+        BEGIN
+          UPDATE conversations SET unread=unread-1
+          WHERE peer=OLD.peer AND OLD.seq>read_through;
+        END;
+        CREATE TRIGGER IF NOT EXISTS change_unread AFTER UPDATE OF is_read ON messages
+        WHEN NEW.mine=0 AND OLD.is_read<>NEW.is_read
+        BEGIN
+          UPDATE conversations SET unread=unread+OLD.is_read-NEW.is_read
+          WHERE peer=NEW.peer AND NEW.seq>read_through;
+        END;
+        CREATE TEMP VIEW chat_rows AS
+        SELECT m.*, c.read_through FROM messages m
+        LEFT JOIN conversations c ON c.peer=m.peer
+      ''');
+  }
+
   void close() {
+    _insert?.close();
+    _releaseDraft?.close();
+    _update?.close();
+    _insert = _releaseDraft = _update = null;
     _connection?.close();
     _connection = null;
   }
@@ -123,47 +187,95 @@ class ChatStore {
     'mine': row['mine'] == 1,
     'kind': row['kind'],
     'state': row['state'],
-    'read': row['is_read'] == 1,
+    'read':
+        row['is_read'] == 1 ||
+        row['mine'] == 0 &&
+            (row['seq'] as int) <= (row['read_through'] as int? ?? 0),
     if (row['favorite'] == 1) 'favorite': true,
     'lastUsed': ?row['last_used'],
   };
 
   void put(Json message) {
     final mine = message['mine'] as bool;
-    _db.execute(
-      '''
+    final insert = _insert ??= _db.prepare('''
       INSERT INTO messages (peer,id,at,mine,kind,state,is_read,body)
       VALUES (?,?,?,?,?,?,?,?)
       ON CONFLICT(peer,id) DO NOTHING
-    ''',
-      [
-        message['peer'],
-        message['id'],
-        message['at'],
-        mine ? 1 : 0,
-        message['kind'],
-        message['state'],
-        mine || message['read'] == true ? 1 : 0,
-        _body(message),
-      ],
-    );
+    ''', persistent: true);
+    insert.execute([
+      message['peer'],
+      message['id'],
+      message['at'],
+      mine ? 1 : 0,
+      message['kind'],
+      message['state'],
+      mine || message['read'] == true ? 1 : 0,
+      _body(message),
+    ]);
   }
 
-  /// Publish the entire system share together. Replaying after an interrupted
+  /// Publish an entire share or draft together. Replaying after an interrupted
   /// launch is safe because every row has an immutable conversation/message ID.
   void putBatch(Iterable<Json> messages) => _transaction(() {
     for (final message in messages) {
       put(message);
+      if (message['mine'] == true && message['kind'] == 'file') {
+        final release = _releaseDraft ??= _db.prepare(
+          'DELETE FROM chat_drafts WHERE owner=? AND token=?',
+          persistent: true,
+        );
+        release.execute([message['peer'], message['id']]);
+      }
     }
   });
 
-  void _transaction(void Function() work) {
-    _db.execute('BEGIN IMMEDIATE');
+  /// Reserve private destinations before moving picker copies into place.
+  /// Publishing the batch simply transfers ownership, even for large videos.
+  void reserveDrafts(String peer, Map<String, String> names) =>
+      _transaction(() {
+        for (final entry in names.entries) {
+          if (!validId(peer) || !validId(entry.key)) {
+            throw const FormatException('会话或文件无效');
+          }
+          _db.execute(
+            'INSERT INTO chat_drafts(owner,token,name) VALUES (?,?,?)',
+            [peer, entry.key, checkedName(entry.value)],
+          );
+        }
+      });
+
+  // Reuse the guarded, retryable unlink queue. On restart replay any durable
+  // message batch first, so only genuinely abandoned drafts are removed.
+  Future<void> discardDrafts([List<String>? tokens]) async {
+    if (tokens != null && tokens.isEmpty) return;
+    final db = _db;
+    final where = tokens == null
+        ? ''
+        : ' WHERE token IN (${List.filled(tokens.length, '?').join(',')})';
+    _transaction(() {
+      db.execute(
+        'INSERT OR IGNORE INTO chat_unlink(owner,token,name,local) '
+        'SELECT owner,token,name,0 FROM chat_drafts$where',
+        tokens ?? const [],
+      );
+      db.execute('DELETE FROM chat_drafts$where', tokens ?? const []);
+    });
+    await _cleanAttachments(db);
+  }
+
+  void _transaction(void Function() work) => _write(_db, work);
+
+  // The transfer journal is already durable. Replaying it before network
+  // startup needs a single commit, not one fsync per pending attachment.
+  void restoreTransfers(void Function() replay) => _transaction(replay);
+
+  static void _write(Database db, void Function() work) {
+    db.execute('BEGIN IMMEDIATE');
     try {
       work();
-      _db.execute('COMMIT');
+      db.execute('COMMIT');
     } catch (_) {
-      _db.execute('ROLLBACK');
+      db.execute('ROLLBACK');
       rethrow;
     }
   }
@@ -199,11 +311,53 @@ class ChatStore {
       }
     }
     final db = _db;
-    final where = ids == null
+    // Removing a contact revokes its grant before this call, and re-pairing
+    // is blocked until cleanup completes. Keep the whole transaction atomic
+    // without keeping Flutter busy writing thousands of scattered WAL pages.
+    if (ids == null &&
+        db.select('SELECT 1 FROM messages WHERE peer=? LIMIT 1 OFFSET 499', [
+          peer,
+        ]).isNotEmpty) {
+      await _eraseLargeConversation(
+        p.join(_base, 'messages.sqlite'),
+        peer,
+        self,
+      );
+    } else {
+      _eraseRows(db, peer, self, selected, requireAll);
+    }
+    await _cleanAttachments(db);
+  }
+
+  // A static entry point prevents native handles being captured by the worker.
+  static Future<void> _eraseLargeConversation(
+    String path,
+    String peer,
+    String self,
+  ) => Isolate.run(() {
+    _checkChatDatabase(path);
+    final db = sqlite3.open(path, mode: OpenMode.readWrite);
+    try {
+      db.execute('PRAGMA busy_timeout=3000');
+      db.execute('PRAGMA synchronous=FULL');
+      _eraseRows(db, peer, self, const {}, false);
+    } finally {
+      db.close();
+    }
+  });
+
+  static void _eraseRows(
+    Database db,
+    String peer,
+    String self,
+    Set<String> selected,
+    bool requireAll,
+  ) {
+    final where = selected.isEmpty
         ? 'peer=?'
         : 'peer=? AND id IN (${List.filled(selected.length, '?').join(',')})';
     final args = [peer, ...selected];
-    _transaction(() {
+    _write(db, () {
       // Mirror _chatContent: only our outgoing messages may refer to a
       // shared copy under self. Never use a saved/exported path from a row.
       db.execute(
@@ -227,18 +381,23 @@ class ChatStore {
       if (requireAll && db.updatedRows != selected.length) {
         throw const FormatException('所选消息已变化，请刷新后重试');
       }
-      db.execute('DELETE FROM conversations WHERE peer=?', [peer]);
-      if (ids != null) {
+      // The highest SQLite rowid can be reused after deletion. Never let a
+      // read receipt for that row mark a future incoming message read.
+      final latest = selected.isEmpty
+          ? null
+          : db.select(
+              'SELECT seq FROM messages WHERE peer=? ORDER BY seq DESC LIMIT 1',
+              [peer],
+            ).firstOrNull?['seq'];
+      if (latest == null) {
+        db.execute('DELETE FROM conversations WHERE peer=?', [peer]);
+      } else {
         db.execute(
-          '''
-          INSERT INTO conversations(peer,latest)
-          SELECT peer,seq FROM messages WHERE peer=? ORDER BY seq DESC LIMIT 1
-        ''',
-          [peer],
+          'UPDATE conversations SET latest=?, read_through=min(read_through,?) WHERE peer=?',
+          [latest, latest, peer],
         );
       }
     });
-    await _cleanAttachments(db);
   }
 
   // Commit the message removal first. Keep failed unlinks for the next open,
@@ -316,32 +475,58 @@ class ChatStore {
 
   /// Never overwrite the identity, direction or original timestamp.
   void update(String id, String peer, Json patch) {
+    if (patch['read'] == false) {
+      // A direct request to reopen an older, read message creates a gap in
+      // the contiguous receipt. Materialize it only on this exceptional path.
+      _transaction(() {
+        final rows = _db.select(
+          '''
+          SELECT read_through FROM chat_rows
+          WHERE peer=? AND id=? AND mine=0 AND seq<=read_through
+        ''',
+          [peer, id],
+        );
+        if (rows.isNotEmpty) {
+          _db.execute(
+            'UPDATE messages SET is_read=1 WHERE peer=? AND mine=0 AND is_read=0 AND seq<=?',
+            [peer, rows.single['read_through']],
+          );
+          _db.execute('UPDATE conversations SET read_through=0 WHERE peer=?', [
+            peer,
+          ]);
+        }
+        _applyUpdate(id, peer, patch);
+      });
+      return;
+    }
+    _applyUpdate(id, peer, patch);
+  }
+
+  void _applyUpdate(String id, String peer, Json patch) {
     final body = _body(patch);
-    _db.execute(
-      '''
+    final statement = _update ??= _db.prepare('''
       UPDATE messages SET
         state=coalesce(?,state),
         is_read=coalesce(?,is_read),
         body=CASE WHEN ? IS NULL THEN body ELSE json_patch(body,?) END
       WHERE peer=? AND id=?
-    ''',
-      [
-        patch['state'],
-        switch (patch['read']) {
-          true => 1,
-          false => 0,
-          _ => null,
-        },
-        body == '{}' ? null : body,
-        body,
-        peer,
-        id,
-      ],
-    );
+    ''', persistent: true);
+    statement.execute([
+      patch['state'],
+      switch (patch['read']) {
+        true => 1,
+        false => 0,
+        _ => null,
+      },
+      body == '{}' ? null : body,
+      body,
+      peer,
+      id,
+    ]);
   }
 
   Json? get(String id, String peer) {
-    final rows = _db.select('SELECT * FROM messages WHERE peer=? AND id=?', [
+    final rows = _db.select('SELECT * FROM chat_rows WHERE peer=? AND id=?', [
       peer,
       id,
     ]);
@@ -370,7 +555,7 @@ class ChatStore {
     if (before != null && after != null) throw const FormatException('分页位置无效');
     final rows = _db.select(
       '''
-      SELECT * FROM messages WHERE peer=?
+      SELECT * FROM chat_rows WHERE peer=?
       ${before == null ? '' : 'AND seq < (SELECT seq FROM messages WHERE peer=? AND id=?)'}
       ${after == null ? '' : 'AND seq > (SELECT seq FROM messages WHERE peer=? AND id=?)'}
       ORDER BY seq ${after == null ? 'DESC' : 'ASC'} LIMIT ?
@@ -419,10 +604,7 @@ class ChatStore {
 
   List<Json> summaries() => _db
       .select('''
-    SELECT m.*, (
-      SELECT COUNT(*) FROM messages u
-      WHERE u.peer=c.peer AND u.mine=0 AND u.is_read=0
-    ) AS unread
+    SELECT m.*, c.read_through, c.unread
     FROM conversations c JOIN messages m ON m.seq=c.latest
     ORDER BY m.seq DESC
   ''')
@@ -430,8 +612,14 @@ class ChatStore {
       .toList();
 
   void read(String peer) {
+    // Avoid contending for the writer lock during a different chat's cleanup.
+    if (_db.select('SELECT 1 FROM conversations WHERE peer=? AND unread>0', [
+      peer,
+    ]).isEmpty) {
+      return;
+    }
     _db.execute(
-      'UPDATE messages SET is_read=1 WHERE peer=? AND mine=0 AND is_read=0',
+      'UPDATE conversations SET read_through=latest, unread=0 WHERE peer=? AND unread>0',
       [peer],
     );
   }

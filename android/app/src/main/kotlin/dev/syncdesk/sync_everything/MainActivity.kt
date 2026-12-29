@@ -38,6 +38,7 @@ class MainActivity : FlutterActivity() {
     private val operations = Executors.newSingleThreadExecutor()
     private val transfers = Executors.newSingleThreadExecutor()
     private var picker: Result? = null
+    private var capture: ChatCapture? = null
     private var importDir: String? = null
     private var pendingFolder: File? = null
     private var pendingExport: Triple<String, Boolean, String?>? = null
@@ -149,6 +150,7 @@ class MainActivity : FlutterActivity() {
         if (::hotSpot.isInitialized) hotSpot.close()
         explanation?.dismiss()
         browser?.dismiss()
+        capture?.cancel()
         picker?.success(null)
         picker = null
         thumbnails.close()
@@ -206,10 +208,29 @@ class MainActivity : FlutterActivity() {
                 "sharedInbox" -> task(reply) { inbox.snapshot() }
                 "pickRoot" -> pick(reply, null)
                 "import" -> pick(reply, arg("dir"))
+                "captureChat" -> {
+                    if (capture != null || picker != null || !visible || !hasWindowFocus()) {
+                        return reply.error("busy", "请返回聊天窗口再截图。", null)
+                    }
+                    capture = ChatCapture(this, shared.captureFolder(arg("dir"))) { count ->
+                        capture = null
+                        if (count < 0) reply.error("capture", "截图失败，请检查系统权限和可用空间。", null)
+                        else reply.success(count)
+                    }.also { it.launch() }
+                }
                 "clipboardRead", "clipboardWrite" -> systemClipboard.handle(call, reply)
                 "paste" -> {
-                    val sources = clipUris(clipboard.primaryClip)
-                    task(reply, transfers) { shared.ingest(arg("dir"), sources) }
+                    // Keep local media on disk. Do not route videos through the
+                    // size-limited, base64-encoded remote clipboard protocol.
+                    val clip = clipboard.primaryClip ?: return reply.success(0)
+                    val sources = clipUris(clip).filter { it.scheme == "content" }
+                    if (sources.isEmpty()) return reply.success(0)
+                    val mime = clip.description.run {
+                        (0 until mimeTypeCount).map { getMimeType(it) }
+                            .filter { it.startsWith("image/") || it.startsWith("video/") }
+                            .singleOrNull()
+                    }
+                    task(reply, transfers) { shared.ingest(arg("dir"), sources, mime) }
                 }
                 "copy", "open" -> export(reply, arg("path"), call.method == "copy")
                 "chatExport" -> exportChat(
@@ -382,6 +403,10 @@ class MainActivity : FlutterActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == ChatCapture.REQUEST) {
+            capture?.onPermission(resultCode, data)
+            return
+        }
         bluetooth.activityResult(requestCode, resultCode)
         if (picker == null) return
         try {

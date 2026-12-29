@@ -20,10 +20,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   if (!instance_lock) return EXIT_FAILURE;
   if (GetLastError() == ERROR_ALREADY_EXISTS) {
     HWND existing = FindWindowW(L"SYNCDESK_FLUTTER_WINDOW", nullptr);
-    if (existing) {
-      if (IsIconic(existing)) ShowWindow(existing, SW_RESTORE);
-      SetForegroundWindow(existing);
-    }
+    if (existing) TrayIcon::Restore(existing);
     CloseHandle(instance_lock);
     return EXIT_SUCCESS;
   }

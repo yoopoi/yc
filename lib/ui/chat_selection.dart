@@ -17,6 +17,7 @@ extension _ChatSelection on _ConversationState {
 
   void _beginSelection(J m) {
     if (_selectionBusy) return;
+    _showEmoji(false);
     _focus.unfocus();
     host._cancelMessageSelection = _exitSelection;
     _changeSelection(() {

@@ -21,6 +21,7 @@ import 'sync_store.dart';
 import 'thumbnail_store.dart';
 
 part 'chat.dart';
+part 'chat_draft.dart';
 part 'chat_media.dart';
 part 'contact_name.dart';
 part 'message_removal.dart';
@@ -108,7 +109,11 @@ class Desk extends Mesh {
   int _savedCursor = 0;
   int _lastCacheCheck = 0;
   int _liveTransfers = 0;
-  int _runningDrops = 0;
+  int _runningCopies = 0;
+  final _resending = <String>{};
+  final _offerSlots = <String, Completer<void>>{};
+  final _inboxRetry = <String, int>{};
+  Future<void>? _receiptSave;
   static const _powerSampleMs = 12000;
   @override
   bool get busyTransferring => _liveTransfers > 0;
@@ -119,6 +124,9 @@ class Desk extends Mesh {
   };
   final _links = <String, (String, String, String?)>{};
   final _chatLinks = <String, (String, String)>{};
+  final _drafts = <String, _DraftFile>{};
+  final _draftBusy = <String>{};
+  Completer<void>? _draftPublishing;
   _ViewerSession? _viewerSession;
   late final String _viewerCache;
   _TerminalSession? _terminal;
@@ -194,6 +202,7 @@ class Desk extends Mesh {
     _loop!.listen((r) => _local(r, web), onError: (_) {});
     _restoreTransfers();
     _restoreChat();
+    if (_chats != null) await _recoverDrafts();
     await _recoverStagedShares();
     if (activate) await setActive(true);
   }
@@ -307,6 +316,7 @@ class Desk extends Mesh {
   @override
   Future<void> onContactRemoved(String key, {required bool eraseChat}) async {
     if (key == id || !validId(key)) throw const FormatException('设备无效');
+    await _forgetDrafts(key);
     _pendingDrops.removeWhere(
       (_, plan) => plan.target == key || plan.jobs.any((j) => j['from'] == key),
     );
@@ -325,6 +335,7 @@ class Desk extends Mesh {
 
   Future<void> stop() async {
     _stopping = true;
+    await _forgetDrafts();
     if (_viewerSession != null) await _closeViewer(_viewerSession!);
     _pendingDrops.clear();
     _saveTimer?.cancel();
@@ -335,6 +346,7 @@ class Desk extends Mesh {
     await Future.wait(
       _workers.values.map((job) => job.catchError((Object _) {})).toList(),
     );
+    await _receiptSave?.catchError((Object _) {});
     await persist();
     await _loop?.close(force: true);
     _chats?.close();
@@ -353,7 +365,7 @@ class Desk extends Mesh {
     return {..._stats, 'name': name, 'clip': _clip};
   }
 
-  Future<Json> snapshot() async {
+  Future<Json> snapshot({String? chatPeer, Set<String>? messageIds}) async {
     _expireOffers();
     final incoming = await _inboxSnapshot();
     await _checkSaved();
@@ -395,6 +407,25 @@ class Desk extends Mesh {
             : a['id'].compareTo(b['id']);
       });
     devices.setRange(1, devices.length, others);
+    // A chat window already has the summary of every conversation. Send live
+    // progress only for the loaded file bubbles. Other callers (including
+    // the transfer manager) still request the complete, independent snapshot.
+    List<Json> progress(List<Json> rows) {
+      if (chatPeer == null || messageIds == null) {
+        return rows.map(Json.from).toList();
+      }
+      if (messageIds.isEmpty) return <Json>[];
+      return [
+        for (final row in rows)
+          if (row['chat'] == true &&
+              (row['outgoing'] == true
+                  ? row['to'] == chatPeer && messageIds.contains(row['key'])
+                  : row['from'] == chatPeer &&
+                        messageIds.contains(row['receipt'])))
+            Json.from(row),
+      ];
+    }
+
     return {
       ..._displaySettings,
       ...incoming,
@@ -420,9 +451,9 @@ class Desk extends Mesh {
       'chats': _chats?.summaries() ?? [],
       'chatRoot': _chatRoot,
       'chatFileActions': [for (final action in _chatActions) action.name],
-      'tasks': _tasks.map(Json.from).toList(),
+      'tasks': progress(_tasks),
       if (_exports.isNotEmpty) 'export': _exportProgress,
-      'offers': _offers.map(Json.from).toList(),
+      'offers': progress(_offers),
       'recent': recent.toList(),
       'downloaded': Json.from(saved),
       'pin': now < pinUntil ? pin : null,
@@ -524,24 +555,36 @@ class Desk extends Mesh {
           throw const FormatException('邀请无效');
         }
         _expireOffers();
-        if (receipt != null && _knownOffer(key, receipt)) {
-          reply(r, {});
-          return;
+        final chat = a['chat'] == true;
+        if (chat &&
+            (!validId(receipt) ||
+                item['dir'] == true ||
+                item['path'] != item['name'] ||
+                (a['name'] != null && a['name'] != item['name']))) {
+          throw const FormatException('无效的文件消息');
         }
-        if (_offers.length >= 40) throw const FormatException('对方有太多未处理的请求');
-        if (a['chat'] == true) {
-          if (!validId(receipt) ||
-              item['dir'] == true ||
-              item['path'] != item['name']) {
-            throw const FormatException('无效的文件消息');
-          }
-          if (_store.get(receipt, key) != null) {
-            reply(r, {});
+        if (receipt != null) {
+          final known = _knownOffer(key, receipt, item, chat);
+          if (known != null) {
+            // Concurrent retries can see an in-memory offer before the first
+            // request has committed it. Acknowledge only a durable queue.
+            if (chat &&
+                (known['state'] == 'waiting' || known['state'] == 'pending')) {
+              await persist();
+            }
+            reply(r, known);
             return;
           }
         }
+        if (chat && a['checkOnly'] == true) {
+          reply(r, {'state': 'error'});
+          return;
+        }
+        if (_offers.length >= _inboxLimit) {
+          throw const FormatException(_inboxFull);
+        }
         _offers.insert(0, {
-          if (a['chat'] == true) 'chat': true,
+          if (chat) 'chat': true,
           ...item,
           'from': key,
           'offer': randomKey(),
@@ -549,13 +592,13 @@ class Desk extends Mesh {
           'receipt': ?receipt,
         });
         final incoming = _offers.first;
-        if (a['chat'] == true) _inboxFile(incoming);
+        if (chat) _inboxFile(incoming);
         if (trusted[key]?['autoReceive'] != false) {
-          await _acceptAutomatically(incoming);
+          reply(r, await _acceptAutomatically(incoming));
         } else {
           await persist();
+          reply(r, {if (chat) 'state': 'pending'});
         }
-        reply(r, {});
         return;
       case '/receipt':
         if (q.method != 'POST') throw const FormatException('回执无效');
@@ -804,6 +847,12 @@ class Desk extends Mesh {
     final String device = a['device'] ?? id, path = a['path'] ?? '';
     switch (op) {
       case 'state':
+        if (a['chatPeer'] is String && a['messageIds'] is List) {
+          return snapshot(
+            chatPeer: a['chatPeer'],
+            messageIds: Set<String>.from(a['messageIds']),
+          );
+        }
         return snapshot();
       case 'sendShared':
       case 'dismissShared':
@@ -824,6 +873,12 @@ class Desk extends Mesh {
         return _syncRpc(op, a);
       case 'chatPasteRead':
         return _chatPasteRead(a);
+      case 'chatDraftAdd':
+      case 'chatDraftRemove':
+      case 'chatDraftPreview':
+      case 'chatDraftList':
+      case 'chatDraftSend':
+        return _chatDraft(op, a);
       case 'chatPasteSend':
         return _chatPasteSend(a);
       case 'thumbnail':
@@ -854,6 +909,9 @@ class Desk extends Mesh {
       case 'chatOpen':
         return _chatRpc(op, device, a);
       case 'chatDelete':
+        // Deletion replays the import journal. Wait for the current draft's
+        // save so a failed queue commit cannot publish it prematurely.
+        if (_draftPublishing != null) await _draftPublishing!.future;
         return _deleteMessages(device, a);
       case 'chatDragOut':
         return _dragChatOut(device, a);
@@ -1169,6 +1227,19 @@ class Desk extends Mesh {
         return;
       }
       final parts = q.uri.pathSegments;
+      if (parts.length == 2 && parts.first == 'draft') {
+        final item = _drafts.values
+            .where((d) => d.ticket == parts.last)
+            .firstOrNull;
+        if (item == null ||
+            !_canChatWith(item.peer) ||
+            (q.method != 'GET' && q.method != 'HEAD')) {
+          r.statusCode = 404;
+          return;
+        }
+        await _stream(q, id, item.name, attachment: await _draftCopy(item));
+        return;
+      }
       if (parts.length == 2 && parts.first == 'attachment') {
         final item = _chatLinks[parts.last];
         if (item == null || (q.method != 'GET' && q.method != 'HEAD')) {

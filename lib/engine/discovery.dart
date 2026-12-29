@@ -60,7 +60,7 @@ extension _DiscoveryRecovery on Mesh {
               peers[key]?['online'] != true,
           linkAddresses: {
             for (final link in _linkServers.entries)
-              link.key: link.value.address.address,
+              link.key: link.value.address,
           },
           onReturnPath: (data, ip, local) =>
               unawaited(_confirmLink(data, ip, local)),

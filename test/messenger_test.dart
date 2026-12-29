@@ -16,6 +16,10 @@ class _App {
   final calls = <(String, J)>[];
   bool remote = false;
   bool dropped = true;
+  bool failDraft = false;
+  final pasteResults = <J>[];
+  Iterable<J> sent(String op) =>
+      calls.where((c) => c.$1 == op).map((c) => c.$2);
   List<String>? chatFileActions;
 
   Future<J> call(String op, J args) async {
@@ -59,13 +63,12 @@ class _App {
               if (m['peer'] == args['device']) m,
           ],
         };
-      case 'chatPasteRead':
-        return {
-          'bytes': (await rootBundle.load(
-            'assets/brand/syncdesk.png',
-          )).buffer.asUint8List(),
-          'name': '原始图片.png',
-        };
+      case 'chatDraftAdd':
+        if (pasteResults.isNotEmpty) return pasteResults.removeAt(0);
+        return {'items': <J>[]};
+      case 'chatDraftSend':
+        if (failDraft) throw const FormatException('暂时无法入队');
+        return {'sent': args['tokens'], 'textSent': true, 'count': 1};
       case 'chatDelete':
         messages.removeWhere(
           (m) =>
@@ -137,6 +140,27 @@ Future<void> _open(WidgetTester t, _App app, double width) async {
 }
 
 void main() {
+  testWidgets(
+    'hidden desktop stops polling the view and refreshes on restore',
+    (t) async {
+      final app = _App('Windows');
+      await _open(t, app, 1120);
+      final binding = t.binding;
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      final previous = app.sent('state').length;
+      await t.pump(const Duration(seconds: 8));
+      expect(app.sent('state'), hasLength(previous));
+      app.remote = true;
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await t.pumpAndSettle();
+      expect(find.text('工作电脑'), findsOneWidget);
+      expect(app.sent('state').length, greaterThan(previous));
+      await t.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
   test('web links trim prose and exclude non-web destinations', () {
     expect(
       chatLinks(
@@ -567,25 +591,169 @@ void main() {
     );
   }
 
+  testWidgets('separate drafts, ordered paste, removal, failure and retry', (
+    t,
+  ) async {
+    final app = _App('Windows')..remote = true;
+    await _open(t, app, 1100);
+    final entry = find.byType(CupertinoTextField).last;
+    app.pasteResults.addAll([
+      {
+        'items': [
+          {'token': 'first', 'name': '一.png', 'size': 302},
+          {'token': 'second', 'name': '二.jpg', 'size': 809},
+        ],
+      },
+      {
+        'items': [
+          {
+            'token': 'movie',
+            'name': '三.mp4',
+            'size': 25000000,
+            'durationMs': 20500,
+          },
+        ],
+      },
+      {'text': '也能粘贴文字'},
+    ]);
+    await t.enterText(entry, '先写');
+    await t.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    for (var i = 0; i < 3; i++) {
+      await t.sendKeyEvent(LogicalKeyboardKey.keyV);
+    }
+    await t.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await t.pumpAndSettle();
+    expect(find.text('先写也能粘贴文字'), findsOneWidget);
+    expect(find.byKey(const ValueKey('draft-movie')), findsOneWidget);
+    expect(app.sent('chatDraftSend'), isEmpty);
+    await t.enterText(entry, '继续说明');
+    await t.tap(find.bySemanticsLabel('移除 二.jpg'));
+    await t.pumpAndSettle();
+    expect(app.sent('chatDraftRemove').single['token'], 'second');
+    await t.tap(find.text('工作电脑'));
+    await t.pumpAndSettle();
+    expect(find.byKey(const ValueKey('draft-items')), findsNothing);
+    await t.enterText(entry, '另一份草稿');
+    await t.tap(find.text('我的本地').first);
+    await t.pumpAndSettle();
+    expect(find.text('继续说明'), findsOneWidget);
+    expect(find.byKey(const ValueKey('draft-movie')), findsOneWidget);
+    app.failDraft = true;
+    await t.tap(find.bySemanticsLabel('保存消息'));
+    await t.pumpAndSettle();
+    expect(find.text('继续说明'), findsOneWidget);
+    expect(find.byKey(const ValueKey('draft-movie')), findsOneWidget);
+    app.failDraft = false;
+    await t.showKeyboard(entry);
+    await t.sendKeyEvent(LogicalKeyboardKey.enter);
+    await t.pumpAndSettle();
+    expect(app.sent('chatDraftSend'), hasLength(2));
+    expect(app.sent('chatDraftSend').last, {
+      'device': app.self,
+      'tokens': ['first', 'movie'],
+      'text': '继续说明',
+    });
+    expect(find.byKey(const ValueKey('draft-items')), findsNothing);
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('emoji replaces selected text and inserts multiple graphemes', (
+    t,
+  ) async {
+    final app = _App('Windows');
+    await _open(t, app, 1100);
+    final entry = find.byType(CupertinoTextField).last;
+    await t.enterText(entry, '甲乙丙');
+    final input = t.widget<CupertinoTextField>(entry).controller!;
+    input.selection = const TextSelection(baseOffset: 1, extentOffset: 2);
+    await t.tap(find.byIcon(I.smile));
+    await t.pumpAndSettle();
+    await t.tap(find.text('😀'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('😂'));
+    await t.pumpAndSettle();
+    expect(input.text, '甲😀😂丙');
+    expect(input.selection.extentOffset, '甲😀😂'.length);
+    await t.sendKeyEvent(LogicalKeyboardKey.escape);
+    await t.pumpAndSettle();
+    expect(find.text('常用'), findsNothing);
+    await t.sendKeyEvent(LogicalKeyboardKey.enter);
+    await t.pumpAndSettle();
+    expect(app.sent('chatSend').single['text'], '甲😀😂丙');
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets(
+    'Android narrow capture can cancel, preview and send without text',
+    (t) async {
+      final app = _App('Android');
+      await _open(t, app, 320);
+      await t.tap(find.text('我的本地'));
+      await t.pumpAndSettle();
+      await t.tap(find.byIcon(I.smile));
+      await t.pumpAndSettle();
+      await t.binding.handlePopRoute();
+      await t.pumpAndSettle();
+      expect(find.byIcon(I.smile), findsOneWidget);
+      await t.tap(find.byIcon(I.scissors));
+      await t.pumpAndSettle();
+      expect(find.byKey(const ValueKey('draft-items')), findsNothing);
+      app.pasteResults.add({
+        'items': [
+          {'token': 'shot', 'name': '截图.png', 'size': 123456},
+        ],
+      });
+      await t.tap(find.byIcon(I.scissors));
+      await t.pumpAndSettle();
+      expect(app.sent('chatDraftAdd').last['source'], 'capture');
+      expect(app.sent('chatDraftSend'), isEmpty);
+      t.view.viewInsets = const FakeViewPadding(bottom: 530);
+      await t.pumpAndSettle();
+      expect(find.byKey(const ValueKey('draft-shot')), findsOneWidget);
+      expect(t.takeException(), isNull);
+      await t.tap(find.bySemanticsLabel('保存消息'));
+      await t.pumpAndSettle();
+      expect(app.sent('chatDraftSend').single['tokens'], ['shot']);
+      expect(find.byKey(const ValueKey('draft-items')), findsNothing);
+      await t.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
   testWidgets('Ctrl+V previews an image before sending and retains text', (
     t,
   ) async {
     final app = _App('Windows');
     await _open(t, app, 1120);
+    app.pasteResults.add({
+      'items': [
+        {
+          'token': 'png1',
+          'name': '原始图片.png',
+          'size': 834,
+          'thumbnail': (await rootBundle.load(
+            'assets/brand/syncdesk.png',
+          )).buffer.asUint8List(),
+        },
+      ],
+    });
     await t.enterText(find.byType(CupertinoTextField).last, '保留草稿');
     await t.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
     await t.sendKeyEvent(LogicalKeyboardKey.keyV);
     await t.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
     await t.pumpAndSettle();
-    expect(app.calls.where((c) => c.$1 == 'chatPasteRead'), hasLength(1));
-    expect(app.calls.where((c) => c.$1 == 'chatPasteSend'), isEmpty);
-    expect(find.text('保存到我的本地'), findsOneWidget);
-    await t.tap(find.bySemanticsLabel('保存图片'));
-    await t.pumpAndSettle();
-    final args = app.calls.where((c) => c.$1 == 'chatPasteSend').single.$2;
-    expect(args['name'], '原始图片.png');
-    expect(args['device'], app.self);
+    expect(app.sent('chatDraftAdd').single['source'], 'paste');
+    expect(app.sent('chatDraftSend'), isEmpty);
+    expect(find.byIcon(I.clipboardPaste), findsNothing);
+    expect(find.byKey(const ValueKey('draft-png1')), findsOneWidget);
     expect(find.text('保留草稿'), findsOneWidget);
+    await t.tap(find.bySemanticsLabel('保存消息'));
+    await t.pumpAndSettle();
+    final args = app.sent('chatDraftSend').single;
+    expect(args['tokens'], ['png1']);
+    expect(args['text'], '保留草稿');
+    expect(args['device'], app.self);
+    expect(find.text('保留草稿'), findsNothing);
+    expect(find.byKey(const ValueKey('draft-items')), findsNothing);
     await t.pumpWidget(const SizedBox.shrink());
   });
 
@@ -607,8 +775,9 @@ void main() {
       expect(app.messages.single['peer'], app.self);
       await t.tap(find.byIcon(I.paperclip));
       await t.pumpAndSettle();
-      expect(app.calls.where((c) => c.$1 == 'chatImport').single.$2, {
+      expect(app.sent('chatDraftAdd').single, {
         'device': app.self,
+        'source': 'picker',
       });
       await t.binding.handlePopRoute();
       await t.pumpAndSettle();

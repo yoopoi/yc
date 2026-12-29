@@ -21,12 +21,19 @@
     <!-- Target 36 inherits LAN access via INTERNET. Add ACCESS_LOCAL_NETWORK
          and request it at runtime together when moving to target 37. -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <application
         android:label="硬传"
         android:allowBackup="false"
         android:networkSecurityConfig="@xml/network_policy"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
+        <service
+            android:name=".ChatCaptureService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection"
+            android:stopWithTask="true" />
         <!-- Only the application may bind. Keep native parser failures away
              from Flutter, active file transfers and the device connection. -->
         <service

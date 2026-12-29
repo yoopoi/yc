@@ -91,6 +91,44 @@ final class WindowsBridge {
   }
 
   bool _dragging = false;
+  bool _capturing = false;
+
+  bool _isChatImport(String directory) {
+    final inbox = p.join(_store.directory.path, 'Chats', 'Files', 'Import');
+    return p.isAbsolute(directory) &&
+        p.equals(p.dirname(directory), inbox) &&
+        validId(p.basename(directory));
+  }
+
+  Future<int> _chatImage(Object? directory, {int? sequence}) async {
+    final capture = sequence == null;
+    if (capture && _capturing) return 0;
+    const invalid = FormatException('无法访问图片暂存目录');
+    if (directory is! String || !_isChatImport(directory)) {
+      throw invalid;
+    }
+    if (capture) _capturing = true;
+    try {
+      // The user can keep the selection open indefinitely. Recheck the entire
+      // path for links and reparse points before publishing the attachment.
+      final target = DropSource(directory);
+      if ((await target.describe())['dir'] != true) throw invalid;
+      final png = capture
+          ? await _channel.invokeMethod<Uint8List>('captureChat')
+          : await _helpers.chatImage(sequence);
+      if (png == null || png.isEmpty) return 0;
+      if ((await target.describe())['dir'] != true) throw invalid;
+      final label = capture ? '截图' : '粘贴图片';
+      await Share(Directory(directory)).write(
+        '$label-${DateTime.now().millisecondsSinceEpoch}.png',
+        Stream.value(png),
+        png.length,
+      );
+      return 1;
+    } finally {
+      if (capture) _capturing = false;
+    }
+  }
 
   Future<bool> _dragChatFiles(Object? paths) async {
     if (_dragging) return false;
@@ -119,7 +157,15 @@ final class WindowsBridge {
   }
 
   Future<int> _import(String directory, String action) async {
-    final paths = await _select(action);
+    final chatPaste = action == 'paste' && _isChatImport(directory);
+    final selection = await _channel.invokeMethod<Object>(
+      action,
+      chatPaste ? 'chat' : null,
+    );
+    if (chatPaste && selection is int) {
+      return _chatImage(directory, sequence: selection);
+    }
+    final paths = (selection as List?)?.cast<String>() ?? const <String>[];
     if (paths.isEmpty) return 0;
     final chat = p.isWithin(p.join(_store.directory.path, 'Chats'), directory);
     if (chat && paths.length > 40) {
@@ -211,6 +257,8 @@ final class WindowsBridge {
       case 'import':
       case 'paste':
         return _import(args['dir'], op == 'paste' ? 'paste' : 'chooseFiles');
+      case 'captureChat':
+        return _chatImage(args['dir']);
       case 'openWebLink':
         return _channel.invokeMethod<void>('open', _webLink(args['url']));
       case 'revealChatFile':

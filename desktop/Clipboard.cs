@@ -16,11 +16,14 @@ using Microsoft.Win32.SafeHandles;
 
 internal static class DeskClipboard {
     const int MaxBytes = 12 * 1024 * 1024;
+    // A 16 MP RGBA image plus PNG filters and compression overhead.
+    const int MaxChatBytes = 68 * 1024 * 1024;
     const int MaxText = 512 * 1024;
     const int MaxItems = 16;
     const string TooBig = "剪贴板图片或文件合计不能超过 12 MiB，请直接发送文件";
     const string BadPath = "仅支持剪贴板中的本地普通文件，文件夹或链接请使用文件管理器传输";
     const string BadImage = "无法识别剪贴板图片，请重新复制";
+    const string TooManyPixels = "剪贴板图片过大，请选择边长不超过 8192、总像素不超过 16777216 的图片";
     const string BadData = "无法识别该剪贴板内容";
     static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
     internal static readonly JavaScriptSerializer Json = new JavaScriptSerializer {
@@ -68,8 +71,7 @@ internal static class DeskClipboard {
     }
     static void Dimensions(int width, int height) {
         Check(width > 0 && height > 0 && width <= 8192 && height <= 8192 &&
-            (long)width * height <= 16777216,
-            "剪贴板图片过大，请选择边长不超过 8192、总像素不超过 16777216 的图片");
+            (long)width * height <= 16777216, TooManyPixels);
     }
     static int BigInt(byte[] data, int i) {
         return (data[i] << 24) | (data[i+1] << 16) | (data[i+2] << 8) | data[i+3];
@@ -222,14 +224,13 @@ internal static class DeskClipboard {
     [DllImport("kernel32.dll")] static extern UIntPtr GlobalSize(IntPtr handle);
     [DllImport("kernel32.dll")] static extern IntPtr GlobalLock(IntPtr handle);
     [DllImport("kernel32.dll")] static extern bool GlobalUnlock(IntPtr handle);
-    static byte[] NativePng() {
-        uint format = RegisterClipboardFormat("PNG");
+    static byte[] NativeBytes(uint format, int limit) {
         if (format == 0 || !OpenClipboard(IntPtr.Zero)) return null;
         try {
             var handle = GetClipboardData(format);
             if (handle == IntPtr.Zero) return null;
             ulong size = GlobalSize(handle).ToUInt64();
-            Check(size <= MaxBytes, TooBig);
+            Check(size <= (ulong)limit, TooBig);
             var ptr = GlobalLock(handle);
             if (ptr == IntPtr.Zero) return null;
             try {
@@ -239,13 +240,87 @@ internal static class DeskClipboard {
             } finally { GlobalUnlock(handle); }
         } finally { CloseClipboard(); }
     }
-    static byte[] Encode(Image image) {
+    static byte[] NativePng() {
+        return NativeBytes(RegisterClipboardFormat("PNG"), MaxBytes);
+    }
+    static byte[] Encode(Image image, int limit = MaxBytes) {
         Dimensions(image.Width, image.Height);
         using (var stream = new MemoryStream()) {
             image.Save(stream, ImageFormat.Png);
-            Check(stream.Length <= MaxBytes, TooBig);
+            Check(stream.Length <= limit, TooBig);
             return stream.ToArray();
         }
+    }
+
+    // Local paste stays in the short-lived helper. Prefer PNG, then an
+    // explicit RGBA DIBV5, before GDI can discard the alpha channel.
+    internal static byte[] ChatPng(byte[] png) {
+        Check(png.Length <= MaxChatBytes, TooBig);
+        using (var image = AsBitmap(png)) return Encode(image, MaxChatBytes);
+    }
+    internal static byte[] ChatDib(byte[] dib) {
+        Check(dib != null && dib.Length >= 40 && dib.Length <= MaxChatBytes, BadImage);
+        int header = BitConverter.ToInt32(dib, 0);
+        int width = BitConverter.ToInt32(dib, 4), height = BitConverter.ToInt32(dib, 8);
+        Check(header >= 40 && header <= dib.Length && height != Int32.MinValue, BadImage);
+        int rows = Math.Abs(height);
+        Dimensions(width, rows);
+        // Only read direct, unpaletted BGR/BGRA arrays. Classic BI_RGB has an
+        // unused high byte that must not silently make the image transparent.
+        if ((header != 40 && header != 124) || BitConverter.ToUInt16(dib, 12) != 1 ||
+            BitConverter.ToUInt32(dib, 32) != 0 ||
+            (header == 124 && BitConverter.ToUInt32(dib, 116) != 0))
+            return null;
+        int bits = BitConverter.ToUInt16(dib, 14);
+        uint compression = BitConverter.ToUInt32(dib, 16);
+        PixelFormat format;
+        if (bits == 32 && compression == 3 && header == 124 &&
+            BitConverter.ToUInt32(dib, 40) == 0xff0000 &&
+            BitConverter.ToUInt32(dib, 44) == 0xff00 &&
+            BitConverter.ToUInt32(dib, 48) == 0xff &&
+            BitConverter.ToUInt32(dib, 52) == 0xff000000)
+            format = PixelFormat.Format32bppArgb;
+        else if (bits == 32 && compression == 0) format = PixelFormat.Format32bppRgb;
+        else if (bits == 24 && compression == 0) format = PixelFormat.Format24bppRgb;
+        else return null;
+        int stride = (width * bits + 31) / 32 * 4;
+        Check(dib.Length >= header + stride * rows, BadImage);
+        var pinned = GCHandle.Alloc(dib, GCHandleType.Pinned);
+        try {
+            int first = header + (height > 0 ? stride * (rows - 1) : 0);
+            using (var image = new Bitmap(width, rows, height > 0 ? -stride : stride,
+                format, IntPtr.Add(pinned.AddrOfPinnedObject(), first)))
+                return Encode(image, MaxChatBytes);
+        } finally { pinned.Free(); }
+    }
+    static int ChatImage(string sequence) {
+        uint expected;
+        if (!UInt32.TryParse(sequence, out expected) || expected != GetClipboardSequenceNumber())
+            return 3;
+        try {
+            var png = NativeBytes(RegisterClipboardFormat("PNG"), MaxChatBytes)
+                ?? NativeBytes(RegisterClipboardFormat("image/png"), MaxChatBytes);
+            byte[] bytes;
+            if (png != null) bytes = ChatPng(png);
+            else {
+                // CF_DIBV5 and CF_DIB are synthesized by Windows for CF_BITMAP.
+                // Bound the dimensions before asking GDI+ for an opaque bitmap.
+                bytes = ChatDib(NativeBytes(17, MaxChatBytes) ?? NativeBytes(8, MaxChatBytes));
+                if (bytes == null) {
+                    if (expected != GetClipboardSequenceNumber()) return 3;
+                    using (var image = Clipboard.GetImage()) {
+                        Check(image != null, BadImage);
+                        bytes = Encode(image, MaxChatBytes);
+                    }
+                }
+            }
+            if (expected != GetClipboardSequenceNumber()) return 3;
+            using (var output = Console.OpenStandardOutput())
+                output.Write(bytes, 0, bytes.Length);
+            return 0;
+        } catch (InvalidDataException error) {
+            return error.Message == TooBig || error.Message == TooManyPixels ? 2 : 1;
+        } catch (Exception) { return 1; }
     }
     internal static object Read(IDataObject clip, Func<byte[]> png) {
         if (clip == null || clip.GetFormats(false).Length == 0)
@@ -332,6 +407,7 @@ internal static class DeskClipboard {
     }
     [STAThread]
     public static int Main(string[] args) {
+        if (args.Length == 2 && args[0] == "chat-image") return ChatImage(args[1]);
         return Execute(args, () => {
             uint before = GetClipboardSequenceNumber();
             var result = Read(Clipboard.GetDataObject(), NativePng);

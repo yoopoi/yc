@@ -96,6 +96,23 @@ class Share {
   Future<List<Json>> _list(String dir, {required bool strict}) async {
     final directory = Directory(await resolve(dir, allowRoot: true));
     final result = <Json>[];
+    // Bound outstanding metadata requests, preserving enumeration order.
+    // A large folder should neither serialize every stat nor enqueue them all.
+    final batch = <(FileSystemEntity, String)>[];
+    Future<void> flush() async {
+      final stats = await Future.wait(batch.map((item) => item.$1.stat()));
+      for (int i = 0; i < stats.length; i++) {
+        final info = stats[i];
+        if (info.type != FileSystemEntityType.directory &&
+            info.type != FileSystemEntityType.file) {
+          if (strict) throw const FormatException('文件类型不支持拖入');
+          continue;
+        }
+        result.add(_describe(dir, batch[i].$2, info));
+      }
+      batch.clear();
+    }
+
     await for (final item in directory.list(followLinks: false)) {
       if (strict) {
         // Browsing can filter unsupported entries. Copying must never report
@@ -111,14 +128,10 @@ class Share {
         if (strict) rethrow;
         continue;
       }
-      final info = await item.stat();
-      if (info.type != FileSystemEntityType.directory &&
-          info.type != FileSystemEntityType.file) {
-        if (strict) throw const FormatException('文件类型不支持拖入');
-        continue;
-      }
-      result.add(_describe(dir, name, info));
+      batch.add((item, name));
+      if (batch.length == 16) await flush();
     }
+    if (batch.isNotEmpty) await flush();
     return result;
   }
 

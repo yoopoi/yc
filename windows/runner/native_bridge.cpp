@@ -281,7 +281,7 @@ NativeBridge::NativeBridge(HWND window, HWND view,
     target_ = window;
   }
   drop->Release();
-  channel_.SetMethodCallHandler([window](const auto& call, auto result) {
+  channel_.SetMethodCallHandler([this, window](const auto& call, auto result) {
     const auto& method = call.method_name();
     const auto arg = Argument(call.arguments());
     if (method == "downloads") {
@@ -300,6 +300,15 @@ NativeBridge::NativeBridge(HWND window, HWND view,
         return result->Error("picker", "无法选择文件或文件夹");
       }
       return result->Success(Value(std::move(paths)));
+    }
+    if (method == "captureChat") {
+      std::shared_ptr<flutter::MethodResult<Value>> reply(std::move(result));
+      capture_.Start(window, [reply](HRESULT hr, std::vector<uint8_t> png) {
+        if (FAILED(hr))
+          return reply->Error("capture", "截图失败，请缩小范围后重试");
+        reply->Success(Value(std::move(png)));
+      });
+      return;
     }
     if (method == "interfaces" || method == "usb" || method == "bluetooth") {
       return result->Success(Value(Adapters(method)));
@@ -354,6 +363,16 @@ NativeBridge::NativeBridge(HWND window, HWND view,
       if (!OpenClipboard(window))
         return result->Error("clipboard", "无法读取剪贴板");
       auto handle = reinterpret_cast<HDROP>(GetClipboardData(CF_HDROP));
+      if (!handle && arg == L"chat" &&
+          (IsClipboardFormatAvailable(RegisterClipboardFormatW(L"PNG")) ||
+           IsClipboardFormatAvailable(RegisterClipboardFormatW(L"image/png")) ||
+           IsClipboardFormatAvailable(CF_DIBV5) ||
+           IsClipboardFormatAvailable(CF_BITMAP))) {
+        // The isolated helper verifies this generation before reading pixels.
+        const int64_t sequence = GetClipboardSequenceNumber();
+        CloseClipboard();
+        return result->Success(Value(sequence));
+      }
       List paths = handle ? DropPaths(handle) : List{};
       CloseClipboard();
       return result->Success(Value(std::move(paths)));

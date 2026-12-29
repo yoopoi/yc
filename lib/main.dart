@@ -39,6 +39,7 @@ part 'ui/shared_files.dart';
 part 'ui/pairing.dart';
 part 'ui/terminal_access.dart';
 part 'ui/chat.dart';
+part 'ui/chat_composer.dart';
 part 'ui/chat_library.dart';
 part 'ui/chat_media.dart';
 part 'ui/chat_history.dart';
@@ -194,12 +195,32 @@ class _Workspace extends State<Workspace> {
     if (mounted) setState(action);
   }
 
-  J state = {};
-  List<J> get devices => List<J>.from(state['devices'] ?? []);
+  // All lookups in a frame share the same snapshot, including when a search
+  // compares every contact name and the preview of its last message.
+  J _state = {};
+  J get state => _state;
+  List<J> devices = const [];
+  final _byId = <Object?, J>{};
+  final _duplicateNames = <Object?>{};
+  J? _localDevice;
+  set state(J value) {
+    _state = value;
+    devices = List<J>.unmodifiable(value['devices'] ?? const []);
+    _localDevice = _self(devices);
+    _byId.clear();
+    _duplicateNames.clear();
+    final names = <Object?, Object?>{};
+    for (final d in devices) {
+      final id = d['id'], name = d['name'];
+      _byId.putIfAbsent(id, () => d);
+      if (names.putIfAbsent(name, () => id) != id) _duplicateNames.add(name);
+    }
+  }
+
   J? _self(List<J> snapshot) =>
       snapshot.where((d) => d['self'] == true).firstOrNull ??
       snapshot.firstOrNull;
-  J get me => _self(devices)!;
+  J get me => _localDevice!;
 
   // Keep the local entry for file operations, but never offer our own
   // identity as a peer, even if another interface advertises the same ID.
@@ -211,12 +232,14 @@ class _Workspace extends State<Workspace> {
 
   List<J> get pairedDevices =>
       remoteDevices.where((d) => d['paired'] == true).toList();
-  J? device(dynamic id) => devices.where((e) => e['id'] == id).firstOrNull;
+  J? device(dynamic id) => _byId[id];
   List<J> get tasks => List<J>.from(state['tasks'] ?? []);
   final _expandedTransfers = <(String, String)>{};
   final _pendingCancels = <String>{};
   final _pendingSync = <String>{};
-  final _chatDrafts = <String, String>{};
+  final _chatDrafts = <String, _ChatDraft>{};
+  List<J>? _chatRows;
+  VoidCallback? _closeEmoji;
   int _locationChange = 0;
   (String, String)? _nextLocation;
   bool _libraryActive = false;
@@ -240,6 +263,12 @@ class _Workspace extends State<Workspace> {
   String sort = 'name', query = '';
   final marked = <String>{};
   final search = TextEditingController();
+  void _searchEdited() {
+    if (page != 'chat' || _composing(search)) return;
+    final next = search.text.trim().toLowerCase();
+    if (query != next) setState(() => query = next);
+  }
+
   List<J> files = [];
   J? _clipboard;
   String? _pullingClipboard;
@@ -277,16 +306,17 @@ class _Workspace extends State<Workspace> {
       _restoreRight();
       return;
     }
+    // IMEs can commit a candidate by changing only the composing range.
+    search.addListener(_searchEdited);
     _stopDrops = listenDrops(_externalDrop);
     HardwareKeyboard.instance.addHandler(shortcut);
     poll();
     schedulePoll();
     life = AppLifecycleListener(
-      onPause: () => timer?.cancel(),
-      onResume: () {
-        schedulePoll();
-        poll();
-      },
+      onHide: _suspendView,
+      onPause: _suspendView,
+      onShow: _resumeView,
+      onResume: _resumeView,
     );
   }
 
@@ -299,8 +329,24 @@ class _Workspace extends State<Workspace> {
   }
 
   AppLifecycleListener? life;
+  // Desktop transfers and discovery run in the engine. Keep them alive in
+  // the tray but stop querying SQLite and rebuilding the hidden window.
+  bool _suspended = false;
+  void _suspendView() {
+    _suspended = true;
+    timer?.cancel();
+  }
+
+  void _resumeView() {
+    if (!_suspended || !mounted) return;
+    _suspended = false;
+    schedulePoll();
+    poll();
+  }
+
   int previousDelay = 0;
   void schedulePoll() {
+    if (_suspended) return;
     final transferring = tasks.any(_isMoving);
     final ms = _pairing && !reduceMotion
         ? 600
@@ -454,6 +500,9 @@ class _Workspace extends State<Workspace> {
     life?.dispose();
     timer?.cancel();
     hide?.cancel();
+    for (final draft in _chatDrafts.values) {
+      draft.input.dispose();
+    }
     searchFocus.dispose();
     search.dispose();
     super.dispose();
@@ -571,7 +620,15 @@ class _Workspace extends State<Workspace> {
     }
     _pendingPoll = Completer<void>();
     try {
-      final next = await widget.call('state', {});
+      final next = await widget.call('state', {
+        if (chatOnly) ...{
+          'chatPeer': here.device,
+          'messageIds': [
+            for (final row in _chatRows ?? const <J>[])
+              if (row['kind'] == 'file' && _canCancel(row)) row['id'],
+          ],
+        },
+      });
       if (!mounted) return;
       final completed = tasks
           .where((e) => e['state'] == 'complete')
@@ -606,7 +663,7 @@ class _Workspace extends State<Workspace> {
       }
       for (final id in lost) {
         _scopes.remove(id);
-        _chatDrafts.remove(id);
+        _chatDrafts.remove(id)?.input.dispose();
       }
       if (rootChanged && devices.isNotEmpty) changed.add(me['id']);
       if (lost.isNotEmpty || changed.isNotEmpty) _thumbnails.clear();
@@ -827,10 +884,20 @@ class _Workspace extends State<Workspace> {
   Widget searchBox(String hint) => SizedBox(
     height: wide ? 36 : 44,
     child: CupertinoTextField(
+      key: page == 'chat' ? const ValueKey('conversation-search') : null,
       controller: search,
       focusNode: searchFocus,
-      onChanged: (v) => setState(() => query = v.trim().toLowerCase()),
-      onSubmitted: page == 'chat' ? (_) => _globalSearch() : null,
+      keyboardType: TextInputType.text,
+      onChanged: page == 'chat'
+          ? null
+          : (v) => setState(() => query = v.trim().toLowerCase()),
+      // The default handler clears the composing range and drops focus
+      // before onSubmitted can distinguish an IME action from a search.
+      onEditingComplete: page == 'chat'
+          ? () {
+              if (!_composing(search)) _globalSearch();
+            }
+          : null,
       textInputAction: page == 'chat' ? TextInputAction.search : null,
       placeholder: hint,
       placeholderStyle: style(13, sub),

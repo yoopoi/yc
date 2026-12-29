@@ -1,14 +1,21 @@
 part of '../main.dart';
 
+bool _composing(TextEditingController controller) {
+  final value = controller.value;
+  return value.isComposingRangeValid && !value.composing.isCollapsed;
+}
+
 extension _HistoryNavigation on _Workspace {
   Future<void> _globalSearch() async {
+    if (_composing(search)) return;
+    final initial = search.text.trim();
     FocusManager.instance.primaryFocus?.unfocus();
     final hit = await Navigator.push<J>(
       context,
       CupertinoPageRoute<J>(
         builder: (ctx) => _ChatLibrary(
           host: this,
-          initialQuery: search.text.trim(),
+          initialQuery: initial,
           close: () => Navigator.pop(ctx),
           locate: (row) => Navigator.pop(ctx, row),
         ),
@@ -40,6 +47,7 @@ extension _HistoryNavigation on _Workspace {
 extension _ConversationLibrary on _ConversationState {
   void _toggleLibrary(bool show) {
     if (!mounted) return;
+    _showEmoji(false);
     _focus.unfocus();
     _changeSelection(() {
       _library = show;
