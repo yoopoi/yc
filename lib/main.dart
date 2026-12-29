@@ -238,6 +238,7 @@ class _Workspace extends State<Workspace> {
   final _pendingCancels = <String>{};
   final _pendingSync = <String>{};
   final _chatDrafts = <String, _ChatDraft>{};
+  String? _contentOperation;
   List<J>? _chatRows;
   VoidCallback? _closeEmoji;
   int _locationChange = 0;
@@ -614,6 +615,7 @@ class _Workspace extends State<Workspace> {
   bool get busy => _polling != null;
   Future<void> poll() async {
     if (_isRight) return _host.poll();
+    if (_contentOperation != null) return;
     if (busy) {
       await _polling?.future;
       return;

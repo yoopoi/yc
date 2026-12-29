@@ -54,6 +54,7 @@ class _MessengerState extends _Workspace {
   @override
   bool shortcut(KeyEvent event) {
     if (!mounted ||
+        _contentOperation != null ||
         event is! KeyDownEvent ||
         devices.isEmpty ||
         ModalRoute.of(context)?.isCurrent != true) {
@@ -90,12 +91,13 @@ class _MessengerState extends _Workspace {
     }
     return PopScope(
       canPop:
+          _contentOperation == null &&
           (wide || here.device.isEmpty) &&
           query.isEmpty &&
           _closeEmoji == null &&
           _cancelMessageSelection == null,
       onPopInvokedWithResult: (popped, _) {
-        if (!popped) back();
+        if (!popped && _contentOperation == null) back();
       },
       child: CupertinoPageScaffold(
         backgroundColor: sheetTone,
@@ -115,7 +117,34 @@ class _MessengerState extends _Workspace {
                   Expanded(child: chat()),
                 ],
               ),
-              if (notice != null && _drag.hover.value == null)
+              if (_contentOperation case final String label) ...[
+                const ModalBarrier(
+                  dismissible: false,
+                  color: Color(0x55000000),
+                ),
+                Center(
+                  child: Container(
+                    padding: const EdgeInsets.all(22),
+                    decoration: box(color: sheetTone, r: 16),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        CupertinoActivityIndicator(
+                          color: blue,
+                          animating: !reduceMotion,
+                        ),
+                        gap,
+                        txt(label, bold: true),
+                        gap,
+                        txt('请保持硬传打开', size: 12, c: sub),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+              if (notice != null &&
+                  _drag.hover.value == null &&
+                  _contentOperation == null)
                 Positioned(
                   left: 16,
                   right: 16,
@@ -192,10 +221,10 @@ extension _MessengerActions on _Workspace {
           if (state['chatRoot'] is String) ...[
             line,
             tile(
-              I.folderOpen,
-              '复制聊天目录',
-              '本机消息与附件的保存位置',
-              () => Navigator.pop(ctx, 'path'),
+              I.hardDrive,
+              '存储管理',
+              '查看目录、转移或清空本机内容',
+              () => Navigator.pop(ctx, 'storage'),
             ),
           ],
           gap,
@@ -211,9 +240,123 @@ extension _MessengerActions on _Workspace {
       final name = await input('本机名称', '输入名称', initial: me['name']);
       if (name != null && mounted) await run('name', {'name': name});
     }
-    if (action == 'path') {
+    if (action == 'storage') await _manageStorage();
+  }
+
+  Future<void> _manageStorage() async {
+    final choice = await popup<String>(
+      '存储管理',
+      (ctx, _) => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          tile(
+            I.folderOpen,
+            '复制聊天目录',
+            state['chatRoot'],
+            () => Navigator.pop(ctx, 'path'),
+            end: Icon(I.copy, size: 16, color: sub),
+          ),
+          line,
+          if (!kIsWeb)
+            tile(
+              I.folderInput,
+              '一键转移所有内容',
+              '选择新文件夹，校验完成后切换存储位置',
+              () => Navigator.pop(ctx, 'move'),
+            ),
+          if (!kIsWeb)
+            tile(
+              I.trash2,
+              '一键清空所有内容',
+              '仅清理本机，保留好友与设置',
+              () => Navigator.pop(ctx, 'clear'),
+              color: red,
+            ),
+        ],
+      ),
+    );
+    if (!mounted || choice == null) return;
+    if (choice == 'path') {
       await Clipboard.setData(ClipboardData(text: state['chatRoot']));
       if (mounted) info('已复制聊天目录');
+      return;
+    }
+    final clear = choice == 'clear';
+    final ok = await popup<bool>(
+      clear ? '清空本机所有内容？' : '转移本机所有内容？',
+      (_, _) => Padding(
+        padding: const EdgeInsets.all(8),
+        child: Text(
+          clear
+              ? '将永久删除本机全部聊天记录、附件、草稿和缓存，取消尚未发出的聊天任务。好友、设置、另存的文件及其他设备的内容会保留。此操作无法撤销。'
+              : '将在所选文件夹中创建独立目录，转移聊天记录、附件、草稿、缩略图和同步记录。校验通过后清理旧副本。请选有足够空间的私密目录，避免其他应用读取聊天内容。设备身份、好友和设置留在原处。',
+          style: style(14, sub),
+        ),
+      ),
+      footer: (ctx, _) => Row(
+        children: [
+          Expanded(child: button(I.x, '取消', () => Navigator.pop(ctx, false))),
+          gap,
+          Expanded(
+            child: clear
+                ? button(
+                    I.trash2,
+                    '确认清空',
+                    () => Navigator.pop(ctx, true),
+                    color: red,
+                  )
+                : _primary(
+                    I.folderOpen,
+                    '选择文件夹',
+                    () => Navigator.pop(ctx, true),
+                  ),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted || _contentOperation != null) return;
+    FocusManager.instance.primaryFocus?.unfocus();
+    updateUI(() => _contentOperation = clear ? '正在清空本机内容' : '正在转移并校验文件');
+    String? result;
+    try {
+      await _polling?.future;
+      if (!mounted) return;
+      final r = await widget.call(
+        clear ? 'clearLocalContent' : 'moveLocalContent',
+        {},
+      );
+      if (!mounted || r['cancelled'] == true) return;
+      if (clear) {
+        for (final draft in _chatDrafts.values) {
+          draft.input.clear();
+          draft.items.clear();
+        }
+        PaintingBinding.instance.imageCache
+          ..clear()
+          ..clearLiveImages();
+        _thumbnails.clear();
+        _nextLocation = null;
+        _chatRows = null;
+        search.clear();
+        query = '';
+        _drag.clear();
+      }
+      _locationChange++;
+      result = clear
+          ? r['pendingCleanup'] == true
+                ? '聊天已清空，重启后会重试清理被占用的附件'
+                : '已清空本机内容，好友和设置已保留'
+          : r['pendingCleanup'] == true
+          ? '已切换存储目录，部分旧文件仍被占用'
+          : '已转移到 ${r['path']}';
+    } catch (e) {
+      result = errorText(e);
+    } finally {
+      if (mounted) {
+        updateUI(() => _contentOperation = null);
+        await poll();
+        if (mounted && result != null) info(result);
+      }
     }
   }
 

@@ -1,8 +1,38 @@
-# Package the generated, source icon for Flutter and platform launchers.
+# Package choice C from the original design board for Flutter and platform launchers.
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 $root = Split-Path $PSScriptRoot -Parent
-$original = [Drawing.Bitmap]::FromFile((Join-Path $root 'assets/brand/syncdesk-fold.png'))
+function Get-YingChuanRibbon {
+    $board = [Drawing.Bitmap]::FromFile((Join-Path $root 'docs/brand-options.png'))
+    try {
+        if ($board.Width -ne 1254 -or $board.Height -ne 1254) {
+            throw 'The source dimensions changed. Check the bounds of choice C.'
+        }
+        # Keep every original ribbon pixel at its original scale. Mask the
+        # board and drop shadow just inside the white rounded square.
+        $crop = [Drawing.Rectangle]::new(75,646,532,532)
+        $tile = [Drawing.Bitmap]::new(532,532,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
+        $brush = [Drawing.TextureBrush]::new($board,$crop)
+        $path = [Drawing.Drawing2D.GraphicsPath]::new()
+        $graphics = [Drawing.Graphics]::FromImage($tile)
+        try {
+            $path.AddArc(5,2,234,234,180,90)
+            $path.AddArc(293,2,234,234,270,90)
+            $path.AddArc(293,297,234,234,0,90)
+            $path.AddArc(5,297,234,234,90,90)
+            $path.CloseFigure()
+            $graphics.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
+            $graphics.FillPath($brush,$path)
+        } finally {
+            $graphics.Dispose()
+            $path.Dispose()
+            $brush.Dispose()
+        }
+        return $tile
+    } finally {
+        $board.Dispose()
+    }
+}
 function Export-SyncDeskIcon([int] $Size, [string] $Target = '') {
     $bitmap = [Drawing.Bitmap]::new($Size, $Size, [Drawing.Imaging.PixelFormat]::Format32bppArgb)
     $graphics = [Drawing.Graphics]::FromImage($bitmap)
@@ -10,23 +40,6 @@ function Export-SyncDeskIcon([int] $Size, [string] $Target = '') {
     try {
         $graphics.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
         $graphics.PixelOffsetMode = [Drawing.Drawing2D.PixelOffsetMode]::HighQuality
-        # Keep a white backplate under the transparent logo on dark launchers.
-        $graphics.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
-        $tile = [Drawing.Drawing2D.GraphicsPath]::new()
-        $radius = [single]($Size * .20)
-        $edge = [single]($Size * .01)
-        $far = [single]($Size - $edge - 2*$radius)
-        try {
-            $tile.AddArc($edge,$edge,2*$radius,2*$radius,180,90)
-            $tile.AddArc($far,$edge,2*$radius,2*$radius,270,90)
-            $tile.AddArc($far,$far,2*$radius,2*$radius,0,90)
-            $tile.AddArc($edge,$far,2*$radius,2*$radius,90,90)
-            $tile.CloseFigure()
-            $graphics.FillPath([Drawing.Brushes]::White,$tile)
-            $graphics.SetClip($tile)
-        } finally {
-            $tile.Dispose()
-        }
         $graphics.DrawImage($original, [Drawing.Rectangle]::new(0,0,$Size,$Size))
         $bitmap.Save($stream, [Drawing.Imaging.ImageFormat]::Png)
         if ($Target) {
@@ -40,7 +53,9 @@ function Export-SyncDeskIcon([int] $Size, [string] $Target = '') {
         $bitmap.Dispose()
     }
 }
+$original = Get-YingChuanRibbon
 try {
+    $original.Save((Join-Path $root 'assets/brand/yingchuan-ribbon.png'), [Drawing.Imaging.ImageFormat]::Png)
     Export-SyncDeskIcon 192 'assets/brand/syncdesk.png'
     Export-SyncDeskIcon 256 'desktop/icon.png'
     foreach ($entry in @{mdpi=48;hdpi=72;xhdpi=96;xxhdpi=144;xxxhdpi=192}.GetEnumerator()) {

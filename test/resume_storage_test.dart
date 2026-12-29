@@ -50,6 +50,29 @@ void main() {
     }
   });
 
+  test('small-file hash hints never truncate data or reuse a digest', () async {
+    final source = file(path);
+    for (final size in [0, 1, 65535, 65536, 65537]) {
+      final data = Uint8List(size);
+      if (size > 0) data.last = 123;
+      await source.writeAsBytes(data);
+      final expected = sha256.convert(data).toString();
+      expect(await fileSha256(source.path, sizeHint: size), expected);
+      expect(await fileSha256(source.path, sizeHint: 0), expected);
+    }
+    await source.writeAsBytes(bytes);
+    final modified = await source.lastModified();
+    expect(await fileSha256(source.path, sizeHint: 6), digest);
+    await source.writeAsBytes(bytes.reversed.toList());
+    await source.setLastModified(modified);
+    expect(await fileSha256(source.path, sizeHint: 6), isNot(digest));
+    await source.delete();
+    await expectLater(
+      fileSha256(source.path, sizeHint: 6),
+      throwsA(isA<FileSystemException>()),
+    );
+  });
+
   test(
     'uninterrupted and resumed writes stay hidden until publication and tolerate lost ACK',
     () async {
@@ -222,6 +245,95 @@ void main() {
     expect((await status()).offset, 3);
     await send(3, [4, 5, 6]);
     expect(await file(path).readAsBytes(), bytes);
+  });
+
+  test(
+    'fragmented input preserves the first sample, block and short tail',
+    () async {
+      const block = 4 * 1024 * 1024;
+      const prefix = block + 77031;
+      final data = Uint8List(block + 196609);
+      for (var i = 0; i < data.length; i++) {
+        data[i] = i % 251;
+      }
+      final expected = sha256.convert(data).toString();
+      final progress = <int>[];
+      final first = Completer<void>();
+      Stream<List<int>> chunks() async* {
+        yield Uint8List.sublistView(data, 0, 13);
+        await first.future.timeout(const Duration(seconds: 2));
+        for (int i = 13; i < prefix; i += 8191) {
+          final end = i + 8191;
+          yield Uint8List.sublistView(data, i, end > prefix ? prefix : end);
+        }
+        throw const SocketException('adapter changed');
+      }
+
+      await expectLater(
+        storage.writeResumable(
+          path,
+          owner,
+          transfer,
+          data.length,
+          44,
+          0,
+          chunks(),
+          digest: expected,
+          progress: (position) {
+            progress.add(position);
+            if (!first.isCompleted) first.complete();
+          },
+        ),
+        throwsA(isA<SocketException>()),
+      );
+      expect(progress.first, 13);
+      expect(progress, contains(block));
+      expect(progress.length, lessThan(100));
+      expect(await file(path).exists(), isFalse);
+      await Share(root).receiveResumable(
+        path,
+        owner,
+        transfer,
+        data.length,
+        44,
+        (offset) async {
+          expect(offset, prefix);
+          return Stream.value(Uint8List.sublistView(data, offset));
+        },
+        digest: expected,
+      );
+      expect(await fileSha256(file(path).path), expected);
+    },
+  );
+
+  test('cancelling a stalled large file discards its buffered tail', () async {
+    final input = StreamController<List<int>>();
+    final first = Completer<void>();
+    final writing = storage.writeResumable(
+      path,
+      owner,
+      transfer,
+      2 * 1024 * 1024,
+      44,
+      0,
+      input.stream,
+      progress: (_) {
+        if (!first.isCompleted) first.complete();
+      },
+    );
+    final cancelled = expectLater(writing, throwsFormatException);
+    input.add([1]);
+    await first.future.timeout(const Duration(seconds: 2));
+    input.add([2, 3]);
+    await Future<void>.delayed(Duration.zero);
+    await storage
+        .cancelResume(owner, transfer)
+        .timeout(const Duration(seconds: 2));
+    await cancelled;
+    await input.close();
+    expect(await staged('.part'), isEmpty);
+    expect(await staged('.log'), isEmpty);
+    expect(await file(path).exists(), isFalse);
   });
 
   test('a conflicting file appearing at commit is never overwritten', () async {

@@ -9,6 +9,8 @@ extension _Devices on _Workspace {
       ? '离线'
       : peer['via'] != null
       ? '经 ${device(peer['via'])?['name'] ?? '中继'}'
+      : peer['usbConnected'] == true
+      ? 'USB 有线已连接'
       : '已连接';
   Widget panel(List<Widget> children) => Container(
     decoration: box(color: sheetTone),
@@ -493,7 +495,11 @@ extension _Devices on _Workspace {
         panel([
           if (!kIsWeb && me['platform'] == 'Android')
             tile(I.smartphone, '手机直连', '蓝牙发现设备，自动协商并创建临时 Wi-Fi', nearby),
-          option(I.network, '自动选择', '通过可用的局域网与 VPN 网卡发现设备'),
+          option(
+            I.network,
+            '自动选择',
+            '通过局域网和 VPN 发现设备。开启 USB 网络共享后优先走有线，拔线自动切回可用网络。',
+          ),
           option(
             I.cable,
             '仅 USB 有线',

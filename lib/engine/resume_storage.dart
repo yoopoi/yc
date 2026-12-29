@@ -10,6 +10,7 @@ typedef ResumePosition = ({int offset, bool complete});
 final _hexId = RegExp(r'^[a-f0-9]{64}$');
 const _blockSize = 4 * 1024 * 1024;
 const _recordSize = 40;
+const _writeSize = 64 * 1024;
 
 String _identifier(List<Object?> fields) =>
     sha256.convert(utf8.encode(jsonEncode(fields))).toString();
@@ -433,7 +434,8 @@ class _Partial {
         final verified = await _scan(target);
         if (verified.records > 0 &&
             verified.offset == length &&
-            (digest == null || await fileSha256(target.path) == digest)) {
+            (digest == null ||
+                await fileSha256(target.path, sizeHint: length) == digest)) {
           return (offset: length, complete: true);
         }
       }
@@ -457,7 +459,8 @@ class _Partial {
 
   Future<void> finish() async {
     if (await partial.length() != length ||
-        digest != null && await fileSha256(partial.path) != digest) {
+        digest != null &&
+            await fileSha256(partial.path, sizeHint: length) != digest) {
       await partial.delete();
       await log.delete();
       throw const FormatException('文件校验失败，请重新传输');
@@ -481,9 +484,15 @@ class _Partial {
       if (await data.length() != offset) throw const FormatException('临时文件已更改');
       final journal = await log.open(mode: FileMode.append);
       try {
+        final start = offset;
+        final combine = length - start >= 1024 * 1024;
+        late final buffer = Uint8List(_writeSize);
+        int buffered = 0;
         int committed = offset;
         var block = _Hash();
+        var committing = false;
         Future<void> checkpoint() async {
+          committing = true;
           final record = Uint8List(_recordSize);
           ByteData.sublistView(record).setInt64(0, offset);
           record.setRange(8, _recordSize, block.finish().bytes);
@@ -492,6 +501,17 @@ class _Partial {
           await journal.writeFrom(record);
           await journal.flush();
           committed = offset;
+          committing = false;
+        }
+
+        Future<void> drain() async {
+          // Never replay a failed write. Recovery trims any bytes past the
+          // last verified record, including a partially written buffer.
+          final count = buffered;
+          buffered = 0;
+          await data.writeFrom(buffer, 0, count);
+          block.sink.addSlice(buffer, 0, count, false);
+          offset += count;
         }
 
         work.op.guard();
@@ -501,20 +521,34 @@ class _Partial {
           while (await input.moveNext()) {
             work.op.guard();
             final chunk = input.current;
-            if (chunk.length > length - offset) {
+            if (chunk.length > length - offset - buffered) {
               throw const FormatException('文件长度异常');
             }
             int begin = 0;
             while (begin < chunk.length) {
               work.op.guard();
-              final count = min(
-                chunk.length - begin,
-                _blockSize - (offset - committed),
-              );
-              await data.writeFrom(chunk, begin, begin + count);
-              block.sink.addSlice(chunk, begin, begin + count, false);
-              offset += count;
-              begin += count;
+              final room = min(length, committed + _blockSize) - offset;
+              final count = min(chunk.length - begin, room);
+              // Publish the first progress sample immediately. Thereafter
+              // merge small TLS fragments up to a write or checkpoint boundary.
+              if (buffered > 0 ||
+                  combine && offset != start && count < min(_writeSize, room)) {
+                // The first TLS fragment can end anywhere. Align subsequent
+                // flushes to the file, so a stall at a block boundary still
+                // publishes that exact offset after a partial first read.
+                final limit = min(_writeSize - offset % _writeSize, room);
+                final take = min(count, limit - buffered);
+                buffer.setRange(buffered, buffered + take, chunk, begin);
+                buffered += take;
+                begin += take;
+                if (buffered < limit) continue;
+                await drain();
+              } else {
+                await data.writeFrom(chunk, begin, begin + count);
+                block.sink.addSlice(chunk, begin, begin + count, false);
+                offset += count;
+                begin += count;
+              }
               progress?.call(offset);
               if (offset - committed == _blockSize && offset < length) {
                 await checkpoint();
@@ -525,8 +559,12 @@ class _Partial {
           if (offset != length) throw const FormatException('传输中断，请重试');
           await checkpoint();
         } catch (_) {
-          if (!work.op.cancelled && committed < offset && offset < length) {
-            await checkpoint();
+          if (!work.op.cancelled && !committing) {
+            // The network guard may itself have failed. Do not notify it
+            // again before sealing this short block. A failed checkpoint
+            // must never be retried with a newly reset hash.
+            if (buffered > 0) await drain();
+            if (committed < offset && offset < length) await checkpoint();
           }
           rethrow;
         } finally {

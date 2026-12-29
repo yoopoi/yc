@@ -23,6 +23,7 @@ import 'thumbnail_store.dart';
 part 'chat.dart';
 part 'chat_draft.dart';
 part 'chat_media.dart';
+part 'clear_local.dart';
 part 'contact_name.dart';
 part 'message_removal.dart';
 part 'mcp.dart';
@@ -38,6 +39,7 @@ part 'folder_sync.dart';
 part 'sync_transport.dart';
 part 'terminal_session.dart';
 part 'viewer_session.dart';
+part 'content_location.dart';
 
 String message(Object e) => switch (e) {
   FormatException() => e.message,
@@ -57,6 +59,7 @@ class Desk extends Mesh {
   final _decodeWaiters = <Completer<void>>[];
   final _directories = _DirectoryPool();
   final _folderStore = SyncStore();
+  final _contentPaths = <String, String>{};
   final _syncIndex = SyncIndex();
   final _syncJobs = <String, _SyncJob>{};
   Timer? _syncTimer;
@@ -105,6 +108,8 @@ class Desk extends Mesh {
   Timer? _watch;
   Timer? _saveTimer;
   bool _stopping = false;
+  Completer<void>? _maintenance;
+  int _contentUsers = 0;
   int _generation = 0;
   int _savedCursor = 0;
   int _lastCacheCheck = 0;
@@ -114,6 +119,7 @@ class Desk extends Mesh {
   final _offerSlots = <String, Completer<void>>{};
   final _inboxRetry = <String, int>{};
   Future<void>? _receiptSave;
+  Future<void>? _inboxSave, _queuedInboxSave;
   static const _powerSampleMs = 12000;
   @override
   bool get busyTransferring => _liveTransfers > 0;
@@ -128,7 +134,7 @@ class Desk extends Mesh {
   final _draftBusy = <String>{};
   Completer<void>? _draftPublishing;
   _ViewerSession? _viewerSession;
-  late final String _viewerCache;
+  late String _viewerCache;
   _TerminalSession? _terminal;
   final _terminalStarts = <String, int>{};
   @override
@@ -188,15 +194,10 @@ class Desk extends Mesh {
     if (needsRoot) {
       await share.root.create(recursive: true);
     }
-    if (info['chatRoot'] is String) {
-      await _openChat(info['chatRoot']);
-    }
+    await _openContentLocations(info);
     if (platform == 'Android' && info['sharedInboxRoot'] is String) {
       _sharedInbox = Share(Directory(info['sharedInboxRoot']));
     }
-    await _covers.open(info['thumbRoot'], share.root);
-    await _initViewerCache(info['thumbRoot']);
-    await _folderStore.open(info['syncRoot'], share.root);
     _restoreSync();
     _loop = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     _loop!.listen((r) => _local(r, web), onError: (_) {});
@@ -335,6 +336,7 @@ class Desk extends Mesh {
 
   Future<void> stop() async {
     _stopping = true;
+    await _maintenance?.future;
     await _forgetDrafts();
     if (_viewerSession != null) await _closeViewer(_viewerSession!);
     _pendingDrops.clear();
@@ -347,6 +349,7 @@ class Desk extends Mesh {
       _workers.values.map((job) => job.catchError((Object _) {})).toList(),
     );
     await _receiptSave?.catchError((Object _) {});
+    await (_queuedInboxSave ?? _inboxSave)?.catchError((Object _) {});
     await persist();
     await _loop?.close(force: true);
     _chats?.close();
@@ -383,6 +386,7 @@ class Desk extends Mesh {
       for (final e in peers.entries)
         {
           ...e.value,
+          if (usesUsb(e.value)) 'usbConnected': true,
           'paired': trusted.containsKey(e.key),
           'pendingName': ?trusted[e.key]?['pendingName'],
           'write': trusted[e.key]?['write'] == true,
@@ -463,7 +467,10 @@ class Desk extends Mesh {
   }
 
   @override
-  Future<void> servePeer(HttpRequest q, String key, bool writable) async {
+  Future<void> servePeer(HttpRequest q, String key, bool writable) =>
+      _usingContent(() => _servePeer(q, key, writable));
+
+  Future<void> _servePeer(HttpRequest q, String key, bool writable) async {
     final grant = trusted[key];
     void checkGrant() {
       if (grant == null || !identical(grant, trusted[key])) {
@@ -569,8 +576,10 @@ class Desk extends Mesh {
             // Concurrent retries can see an in-memory offer before the first
             // request has committed it. Acknowledge only a durable queue.
             if (chat &&
-                (known['state'] == 'waiting' || known['state'] == 'pending')) {
-              await persist();
+                (known['state'] == 'waiting' ||
+                    known['state'] == 'pending' ||
+                    _outbox.containsKey('receipt/$key/$receipt'))) {
+              await _persistInbox();
             }
             reply(r, known);
             return;
@@ -844,6 +853,15 @@ class Desk extends Mesh {
   }
 
   Future<Json> call(String op, [Json a = const {}]) async {
+    if (op == 'clearLocalContent') {
+      if (a.isNotEmpty) throw const FormatException('清空操作不接受路径或设备参数');
+      return _contentMaintenance(_clearLocalContent);
+    }
+    if (op == 'moveLocalContent') return _moveLocalContent(a);
+    return _usingContent(() => _call(op, a));
+  }
+
+  Future<Json> _call(String op, Json a) async {
     final String device = a['device'] ?? id, path = a['path'] ?? '';
     switch (op) {
       case 'state':
@@ -1237,7 +1255,9 @@ class Desk extends Mesh {
           r.statusCode = 404;
           return;
         }
-        await _stream(q, id, item.name, attachment: await _draftCopy(item));
+        await _usingContent(() async {
+          await _stream(q, id, item.name, attachment: await _draftCopy(item));
+        });
         return;
       }
       if (parts.length == 2 && parts.first == 'attachment') {
@@ -1246,8 +1266,10 @@ class Desk extends Mesh {
           r.statusCode = 404;
           return;
         }
-        final file = await _chatPreviewFile(item.$1, item.$2);
-        await _stream(q, id, p.basename(file.path), attachment: file);
+        await _usingContent(() async {
+          final file = await _chatPreviewFile(item.$1, item.$2);
+          await _stream(q, id, p.basename(file.path), attachment: file);
+        });
         return;
       }
       if (parts.isNotEmpty && parts.first == 'file') {

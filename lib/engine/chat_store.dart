@@ -283,6 +283,37 @@ class ChatStore {
   Future<void> eraseConversation(String peer, String self) =>
       _erase(peer, self, null);
 
+  // Never delete the folder. It may contain unrelated files or exported
+  // copies. Fully journal the owned drafts and messages in one transaction.
+  Future<int> eraseAll(String self) async {
+    if (!validId(self)) throw const FormatException('无效的本机身份');
+    final db = _db;
+    final count =
+        db.select('SELECT count(*) FROM messages').single.values.first as int;
+    if (count >= 500) {
+      await _eraseLargeConversation(
+        p.join(_base, 'messages.sqlite'),
+        null,
+        self,
+      );
+    } else {
+      _eraseRows(db, null, self, const {}, false);
+    }
+    await _cleanAttachments(db);
+    try {
+      // DELETE alone leaves the old pages in the main database file.
+      db.execute('VACUUM');
+      db.execute('PRAGMA wal_checkpoint(TRUNCATE)');
+    } on SqliteException {
+      // Compaction can fail for lack of spare disk space. Deletion and the
+      // retry journal are already committed and must not be reported as lost.
+    }
+    return count;
+  }
+
+  bool get pendingAttachmentCleanup =>
+      _db.select('SELECT 1 FROM chat_unlink LIMIT 1').isNotEmpty;
+
   Future<void> eraseMessage(String peer, String self, String messageId) =>
       _erase(peer, self, [messageId]);
 
@@ -332,7 +363,7 @@ class ChatStore {
   // A static entry point prevents native handles being captured by the worker.
   static Future<void> _eraseLargeConversation(
     String path,
-    String peer,
+    String? peer,
     String self,
   ) => Isolate.run(() {
     _checkChatDatabase(path);
@@ -348,15 +379,17 @@ class ChatStore {
 
   static void _eraseRows(
     Database db,
-    String peer,
+    String? peer,
     String self,
     Set<String> selected,
     bool requireAll,
   ) {
-    final where = selected.isEmpty
+    final where = peer == null
+        ? '1'
+        : selected.isEmpty
         ? 'peer=?'
         : 'peer=? AND id IN (${List.filled(selected.length, '?').join(',')})';
-    final args = [peer, ...selected];
+    final args = [?peer, ...selected];
     _write(db, () {
       // Mirror _chatContent: only our outgoing messages may refer to a
       // shared copy under self. Never use a saved/exported path from a row.
@@ -376,6 +409,15 @@ class ChatStore {
         [...args, self, self],
       );
       db.execute('DELETE FROM messages WHERE $where', args);
+      if (peer == null) {
+        db.execute('''
+          INSERT OR IGNORE INTO chat_unlink(owner,token,name,local)
+          SELECT owner,token,name,0 FROM chat_drafts;
+          DELETE FROM chat_drafts;
+          DELETE FROM conversations;
+        ''');
+        return;
+      }
       // UNIQUE(peer,id) makes the affected-row count exact. On a stale ID
       // roll back both the DELETE and its attachment jobs before any file I/O.
       if (requireAll && db.updatedRows != selected.length) {

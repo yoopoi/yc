@@ -25,7 +25,26 @@ void checkSyncEntry(String path) => _checkDropEntry(path);
 Future<void> movePrivateFile(File source, File destination) =>
     _publish(source.path, destination.path);
 
-Future<String> fileSha256(String absolutePath) => Isolate.run(
+const _inlineHashLimit = 64 * 1024;
+
+// File transfers already know the length from a stat. Avoid spawning two
+// isolates per tiny attachment. The hint only selects a strategy: always
+// read through EOF, even if a file is replaced after the stat.
+Future<String> fileSha256(String absolutePath, {int? sizeHint}) async {
+  if (sizeHint != null && sizeHint >= 0 && sizeHint <= _inlineHashLimit) {
+    final data = BytesBuilder(copy: false);
+    await for (final chunk in File(absolutePath).openRead()) {
+      if (chunk.length > _inlineHashLimit - data.length) {
+        return _backgroundDigest(absolutePath);
+      }
+      data.add(chunk);
+    }
+    return sha256.convert(data.takeBytes()).toString();
+  }
+  return _backgroundDigest(absolutePath);
+}
+
+Future<String> _backgroundDigest(String absolutePath) => Isolate.run(
   () async =>
       (await sha256.bind(File(absolutePath).openRead()).first).toString(),
 );

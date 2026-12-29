@@ -232,6 +232,21 @@ void main() {
     }
   });
 
+  test(
+    'local clear discards staged shares but preserves external originals',
+    () async {
+      await phone.enableChats();
+      final source = await phone.file('sample.txt').writeAsString('original');
+      final staged = await phone.stage('sample.txt', 'private copy');
+      await phone.shared(1);
+      await phone.desk.call('clearLocalContent');
+      expect(await staged.exists(), isFalse);
+      expect(await source.readAsString(), 'original');
+      expect(await phone.rows('sharedFiles'), isEmpty);
+      expect(phone.desk.trusted.containsKey(pc.id), isTrue);
+    },
+  );
+
   test('system shares auto-receive outside the public source folder', () async {
     const name = '工作 文档.md';
     final source = await phone.stage(name, '仅分享这一份');

@@ -493,6 +493,31 @@ extension _Tasks on Desk {
     );
   }
 
+  // Only incoming chat attachments can share these commits. The first
+  // snapshot is immediate. Any changes made while it is being saved wait
+  // for a fresh snapshot together; they cannot join the frozen first one.
+  // Keep unrelated configuration writes and rollback journals independent.
+  Future<void> _persistInbox() {
+    if (_stopping) return persist();
+    final queued = _queuedInboxSave;
+    if (queued != null) return queued;
+
+    Future<void> write() {
+      _queuedInboxSave = null;
+      return _inboxSave = Future<void>.sync(persist).whenComplete(() {
+        _inboxSave = null;
+      });
+    }
+
+    final current = _inboxSave;
+    if (current == null) return write();
+    // Report failure to that snapshot's callers only. The next group can
+    // still commit after a transient storage error.
+    return _queuedInboxSave = current
+        .catchError((Object _) {})
+        .then((_) => write());
+  }
+
   Future<void> _applyReceipt(String peer, Json receipt) async {
     final t = _tasks
         .where(
@@ -560,11 +585,17 @@ extension _Tasks on Desk {
     return key;
   }
 
-  Future<void> _durable(String key) async {
+  Future<void> _durable(String key, {bool inbox = false}) async {
     final item = _outbox[key]!;
     _committing.add(item);
     try {
-      await persist();
+      item.remove('retrySave');
+      await (inbox ? _persistInbox() : persist());
+    } catch (_) {
+      // A periodic or in-flight delivery must not send the terminal
+      // acknowledgement after its settings write failed.
+      if (inbox) item['retrySave'] = true;
+      rethrow;
     } finally {
       _committing.remove(item);
     }
@@ -587,7 +618,9 @@ extension _Tasks on Desk {
       'total': offer['dir'] == true ? (task?['total'] ?? 0) : offer['size'],
       'resumedAt': ?task?['resumedAt'],
     });
-    if (_finalStates.contains(state)) return _durable(key);
+    if (_finalStates.contains(state)) {
+      return _durable(key, inbox: task?['chat'] == true);
+    }
     await _deliver(key);
   }
 
@@ -597,9 +630,14 @@ extension _Tasks on Desk {
         _committing.contains(item) ||
         !active ||
         _stopping ||
-        !_notifying.add(key)) {
+        _notifying.contains(key)) {
       return;
     }
+    if (item['retrySave'] == true) {
+      await _durable(key, inbox: true).catchError((Object _) {});
+      return;
+    }
+    _notifying.add(key);
     try {
       await remote(item['peer'], item['op'], item['data']);
       if (identical(_outbox[key], item)) {
@@ -727,7 +765,7 @@ extension _Tasks on Desk {
           throw const FormatException('无法复制到自身目录');
         }
       }
-      await persist();
+      await (t['chat'] == true ? _persistInbox() : persist());
       if (_activeTask(t)) _launch(t);
     } catch (e) {
       t.addAll({'state': 'error', 'error': message(e)});

@@ -16,6 +16,9 @@ final class WindowsBridge {
   static const _channel = MethodChannel('syncdesk/native');
   final WindowsStore _store;
   late final _helpers = WindowsHelpers(_store.directory);
+  // The engine owns migration and persistence. This is the active attachment
+  // boundary only; info must continue to report the original profile path.
+  late String _chatRoot = p.join(_store.directory.path, 'Chats');
 
   static final _openable =
       ('txt md csv pdf doc docx xls xlsx ppt pptx odt ods odp rtf dwg dxf '
@@ -28,6 +31,33 @@ final class WindowsBridge {
 
   Future<List<String>> _select(String op) async =>
       await _channel.invokeListMethod<String>(op) ?? const [];
+
+  Future<String?> _pickContentRoot() async {
+    final choice = (await _select('chooseFolder')).firstOrNull;
+    if (choice == null) return null;
+    if ((await DropSource(choice).describe())['dir'] != true) {
+      throw const FormatException('请选择本地文件夹');
+    }
+    // File attributes alone do not tell us whether a Windows ACL permits
+    // creating files. Probe with an exclusive name, never touch user content.
+    final probe = File(p.join(choice, '.syncdesk-check-${randomKey()}.tmp'));
+    try {
+      await probe.create(exclusive: true);
+      await probe.delete();
+    } on FileSystemException {
+      throw const FormatException('无法写入所选目录，请检查权限');
+    }
+    return choice;
+  }
+
+  Future<void> _setContentRoot(Object? path) async {
+    if (path is! String ||
+        !p.equals(p.basename(path), 'Chats') ||
+        (await DropSource(path).describe())['dir'] != true) {
+      throw const FormatException('聊天存储目录不可用');
+    }
+    _chatRoot = path;
+  }
 
   // The existing native channel uses ShellExecuteW with a fixed verb and no
   // parameters. Hand it a parsed web URI only, never an arbitrary protocol.
@@ -74,7 +104,7 @@ final class WindowsBridge {
   }
 
   Future<String> _checkedChatFile(Object? path) async {
-    final files = p.join(_store.directory.path, 'Chats', 'Files');
+    final files = p.join(_chatRoot, 'Files');
     const invalid = FormatException('请选择已保存的聊天附件');
     if (path is! String || !p.isAbsolute(path) || !p.isWithin(files, path)) {
       throw invalid;
@@ -94,7 +124,7 @@ final class WindowsBridge {
   bool _capturing = false;
 
   bool _isChatImport(String directory) {
-    final inbox = p.join(_store.directory.path, 'Chats', 'Files', 'Import');
+    final inbox = p.join(_chatRoot, 'Files', 'Import');
     return p.isAbsolute(directory) &&
         p.equals(p.dirname(directory), inbox) &&
         validId(p.basename(directory));
@@ -117,7 +147,10 @@ final class WindowsBridge {
           ? await _channel.invokeMethod<Uint8List>('captureChat')
           : await _helpers.chatImage(sequence);
       if (png == null || png.isEmpty) return 0;
-      if ((await target.describe())['dir'] != true) throw invalid;
+      if ((await target.describe())['dir'] != true ||
+          !_isChatImport(directory)) {
+        throw invalid;
+      }
       final label = capture ? '截图' : '粘贴图片';
       await Share(Directory(directory)).write(
         '$label-${DateTime.now().millisecondsSinceEpoch}.png',
@@ -157,6 +190,7 @@ final class WindowsBridge {
   }
 
   Future<int> _import(String directory, String action) async {
+    final chat = p.isWithin(_chatRoot, directory);
     final chatPaste = action == 'paste' && _isChatImport(directory);
     final selection = await _channel.invokeMethod<Object>(
       action,
@@ -167,7 +201,9 @@ final class WindowsBridge {
     }
     final paths = (selection as List?)?.cast<String>() ?? const <String>[];
     if (paths.isEmpty) return 0;
-    final chat = p.isWithin(p.join(_store.directory.path, 'Chats'), directory);
+    if (chat && !p.isWithin(_chatRoot, directory)) {
+      throw const FormatException('聊天存储目录已变更，请重试');
+    }
     if (chat && paths.length > 40) {
       throw const FormatException('一次最多发送 40 个文件');
     }
@@ -247,6 +283,11 @@ final class WindowsBridge {
         );
       case 'claimDrop':
         return claimDesktopDrop(args['token']);
+      case 'pickContentRoot':
+        return _pickContentRoot();
+      case 'setContentRoot':
+        await _setContentRoot(args['path']);
+        return null;
       case 'pickRoot':
         final choice = (await _select('chooseFolder')).firstOrNull;
         if (choice == null) return null;

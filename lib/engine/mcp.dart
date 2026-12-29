@@ -3,7 +3,10 @@ part of 'desk.dart';
 // Deliberately separate from Desk.call, the peer protocol and HTTP handlers.
 // Every public response is projected onto a small set of allowed fields.
 extension DeskMcp on Desk {
-  Future<Json> mcpCall(String name, Json args) async {
+  Future<Json> mcpCall(String name, Json args) =>
+      _usingContent(() => _mcpCall(name, args));
+
+  Future<Json> _mcpCall(String name, Json args) async {
     if (_stopping) throw const FormatException('客户端已关闭');
     final fields = switch (name) {
       'syncdesk_get_status' ||

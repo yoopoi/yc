@@ -31,7 +31,9 @@ internal class SharedFiles(private val context: Context) {
         File(context.getExternalFilesDir(null) ?: context.filesDir, "SyncDesk").canonicalFile
     }
 
-    val chatRoot: File by lazy { File(context.filesDir.canonicalFile, "Chats") }
+    val defaultChatRoot: File by lazy { File(context.filesDir.canonicalFile, "Chats") }
+    @Volatile private var activeChatRoot: File? = null
+    val chatRoot: File get() = activeChatRoot ?: defaultChatRoot
 
     // This client needs a native path for Dart random-access IO. Never treat a
     // content URI's path as a filesystem path or guess paths of cloud documents.
@@ -52,10 +54,32 @@ internal class SharedFiles(private val context: Context) {
         return File(base.canonicalFile, parts[1])
     }
 
+    private fun requireWritable(folder: File) {
+        require(folder.isAbsolute && folder == folder.canonicalFile &&
+            folder.isDirectory && folder.canRead() && folder.canWrite())
+    }
+
     fun select(folder: File): String {
-        require(folder == folder.canonicalFile && folder.isDirectory && folder.canRead() && folder.canWrite())
+        requireWritable(folder)
         check(choices.edit().putString("selected", folder.path).commit())
         return folder.path
+    }
+
+    // Picking storage must not grant a new shared folder. A document provider
+    // may grant URI access without allowing Dart to write the native path.
+    fun contentFolder(folder: File): String {
+        requireWritable(folder)
+        val probe = File.createTempFile(".syncdesk-check-", ".tmp", folder)
+        check(probe.delete())
+        return folder.path
+    }
+
+    fun setContentRoot(path: String): Nothing? {
+        val folder = File(path)
+        require(folder.path == path && folder.name == "Chats")
+        requireWritable(folder)
+        activeChatRoot = folder
+        return null
     }
 
     fun checked(path: String): File {
@@ -68,9 +92,13 @@ internal class SharedFiles(private val context: Context) {
 
     // Only the per-request staging folder may accept picker/clipboard writes.
     // The database and its sidecars must never be exported to another app.
-    private fun transferPath(path: String, importing: Boolean): File {
-        if (!path.startsWith(chatRoot.path + "/")) return checked(path)
-        val files = File(chatRoot, "Files")
+    private fun transferPath(path: String, importing: Boolean, chatOnly: Boolean = false): File {
+        val root = chatRoot
+        if (!path.startsWith(root.path + "/")) {
+            require(!chatOnly)
+            return checked(path)
+        }
+        val files = File(root, "Files")
         val file = File(path)
         require(file.isAbsolute && file.canonicalPath == path && path.startsWith(files.path + "/"))
         if (importing) {
@@ -81,8 +109,7 @@ internal class SharedFiles(private val context: Context) {
 
     // Screenshots must never be captured into the folder shared with peers.
     fun captureFolder(path: String): File {
-        require(path.startsWith(chatRoot.path + "/"))
-        return transferPath(path, importing = true).also { require(it.isDirectory) }
+        return transferPath(path, importing = true, chatOnly = true).also { require(it.isDirectory) }
     }
 
     private val forbidden = Regex("""[<>:"/\\|?*\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]""")
@@ -191,13 +218,21 @@ internal class SharedFiles(private val context: Context) {
         return file
     }
 
-    fun cleanExports() {
+    fun cleanExports(all: Boolean = false): Boolean {
         val cache = File(context.cacheDir, "exports")
+        if (!cache.exists()) return true
+        if (cache.canonicalFile != cache) return false
         val expiry = System.currentTimeMillis() - 24L * 60 * 60 * 1000
-        cache.listFiles()?.filter { it.isDirectory && it.lastModified() < expiry }?.forEach { old ->
-            old.listFiles()?.filter { it.isFile }?.forEach { it.delete() }
-            old.delete()
+        var complete = true
+        val entries = cache.listFiles() ?: return false
+        for (old in entries) {
+            if (!all && old.lastModified() >= expiry) continue
+            if (!old.isDirectory || old.canonicalFile != old ||
+                runCatching { UUID.fromString(old.name).toString() }.getOrNull() != old.name) continue
+            old.listFiles()?.filter { it.isFile && it.canonicalFile == it }?.forEach { it.delete() }
+            if (!old.delete() && old.exists()) complete = false
         }
+        return complete
     }
 
     /** Only immutable copies in a narrow private cache are exposed to other apps. */

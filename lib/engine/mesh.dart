@@ -17,6 +17,7 @@ part 'discovery.dart';
 part 'link_local.dart';
 part 'pairing.dart';
 part 'relay.dart';
+part 'usb_route.dart';
 
 const servicePort = 42372;
 const discoveryPort = 42371;
@@ -91,6 +92,10 @@ abstract class Mesh {
   String get name => settings['name'];
   bool get bluetooth => settings["bluetooth"] == true;
   bool get usb => settings["wired"] == true;
+  bool usesUsb(Json peer) =>
+      peer['online'] == true &&
+      peer['via'] == null &&
+      (usb || _usbLocal(peer['host']) != null);
   bool get wired => usb || bluetooth;
   String? pin;
   final _incomingPairs = <String, _PairInvite>{};
@@ -172,6 +177,8 @@ abstract class Mesh {
   String? _networkSignature;
   final _directPorts = <String, Map<String, int>>{};
   final _lastDirect = <String, (String, int)>{};
+  Set<String> _usbLocals = {};
+  final _beforeUsb = <String, (String, int)>{};
   final _seen = <String, int>{};
   final _tunnels = <_RelayPipe>{};
   final _failedDirect = <String, int>{};
@@ -306,6 +313,8 @@ abstract class Mesh {
     final links = _linkServers.values.toList();
     _linkServers.clear();
     _linkProbes.clear();
+    _usbLocals = {};
+    _beforeUsb.clear();
     routes.clear();
     _directPorts.clear();
     _seen.clear();
@@ -384,6 +393,7 @@ abstract class Mesh {
       if (!testing && current()) await _attachLinkAddresses(cards);
       if (!current()) return;
       final all = cards.map((n) => n['ip'] as String).toList()..sort();
+      final usbLocals = await _detectUsb(all);
       String? source;
       if (wired) {
         final selected = List<String>.from(
@@ -399,19 +409,25 @@ abstract class Mesh {
           ? [?source]
           : all;
       if (!current()) return;
-      networks = cards;
       _scanWarning = null;
-      final signature = ([
-        for (final card in cards)
-          if (source == null || card['ip'] == source)
-            jsonEncode([card['name'], card['ip'], card['mask'], card['link6']]),
-      ]..sort()).join(',');
+      final signature = jsonEncode([
+        _networkStamp(cards, source: source),
+        usbLocals.toList()..sort(),
+      ]);
+      if (server != null &&
+          _networkSignature != signature &&
+          _usbOnlyChange(cards, usbLocals)) {
+        await _refreshUsb(cards, usbLocals, ips, signature, current);
+        if (!current()) return;
+      }
+      networks = cards;
       if (server == null ||
           _networkSignature != signature ||
           ips.join(',') != addresses.join(',') ||
           binding != source) {
         await _unbind();
         if (!current()) return;
+        _usbLocals = usbLocals;
         _networkSignature = signature;
         binding = source;
         addresses = ips;
@@ -537,7 +553,7 @@ abstract class Mesh {
       return;
     }
     if (old != null && old['online'] == true && trusted.containsKey(key)) {
-      if (old['via'] != null || old['reverse'] == true) {
+      if (old['via'] != null || old['reverse'] == true || _preferUsb(old, ip)) {
         unawaited(_tryDirect(key, ip, port));
       }
       return;
@@ -595,7 +611,8 @@ abstract class Mesh {
       ..findProxy = ((_) => 'DIRECT')
       ..badCertificateCallback = (cert, host, port) =>
           fingerprint(cert.der) == key;
-    final source = binding;
+    final address = target ?? peers[key]?['host'] as String?;
+    final source = binding ?? _usbLocal(address);
     if (via != null) {
       c.connectionTimeout = const Duration(seconds: 14);
       c.connectionFactory = (uri, _, _) => _relayConnection(via, key);
@@ -604,7 +621,7 @@ abstract class Mesh {
       c.connectionTimeout = const Duration(seconds: 8);
       c.connectionFactory = (uri, _, _) => _nextReverse(key);
     } else {
-      final host = target ?? peers[key]?['host'] as String?;
+      final host = address;
       final link = host == null ? null : _linkFor(host);
       if (link != null || source != null) {
         c.connectionFactory = (uri, _, _) => _boundConnection(
@@ -891,6 +908,12 @@ abstract class Mesh {
       'name': cleanName(stats['name']),
     });
     if (peer['via'] == null && peer['reverse'] != true) {
+      final previous = _lastDirect[key];
+      if (_usbLocal(peer['host']) != null &&
+          previous != null &&
+          _usbLocal(previous.$1) == null) {
+        _beforeUsb[key] = previous;
+      }
       _lastDirect[key] = (peer['host'], peer['port']);
       _failedDirect.remove(key);
       _learnRoutes(key, routes);
@@ -1040,6 +1063,7 @@ abstract class Mesh {
     _probingDirect.remove(key);
     _cancelPending(key);
     _lastDirect.remove(key);
+    _beforeUsb.remove(key);
     routes.remove(key);
     _directPorts.remove(key);
     _seen.remove(key);
@@ -1152,6 +1176,12 @@ abstract class Mesh {
         return;
       }
       if (via == null &&
+          peers[key]?['online'] == true &&
+          _preferUsb(peers[key]!, address)) {
+        // Only one side may hear USB discovery. A new inbound path still
+        // needs its own pinned outbound check before replacing Wi-Fi.
+        unawaited(_tryDirect(key, address, servicePort));
+      } else if (via == null &&
           address != peers[key]?['host'] &&
           peers[key]?['online'] != true &&
           peers[key]?['via'] == null) {

@@ -11,6 +11,120 @@ void main() {
   if (!Platform.isWindows) return;
   final binding = TestWidgetsFlutterBinding.ensureInitialized();
   final messenger = binding.defaultBinaryMessenger;
+  test(
+    'content selection and activation keep separate attachment boundaries',
+    () async {
+      final temp = await Directory.systemTemp.createTemp('syncdesk-content-');
+      final profile = await Directory(p.join(temp.path, 'profile')).create();
+      final original = await Directory(p.join(profile.path, 'Chats')).create();
+      final choice = await Directory(p.join(temp.path, '备份 目录')).create();
+      final next = Directory(p.join(choice.path, 'Chats'));
+      final bridge = WindowsBridge(store: WindowsStore(directory: profile));
+      const channel = MethodChannel('syncdesk/native');
+      addTearDown(() async {
+        messenger.setMockMethodCallHandler(channel, null);
+        await bridge.close();
+        await temp.delete(recursive: true);
+      });
+      final file = await File(p.join(temp.path, '原图.png')).writeAsBytes([1, 2]);
+      final actions = <MethodCall>[];
+      String? selection;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        switch (call.method) {
+          case 'downloads':
+            return temp.path;
+          case 'chooseFolder':
+            return <String>[?selection];
+          case 'captureChat':
+            return Uint8List.fromList([1, 2, 3]);
+          case 'paste':
+            expect(call.arguments, 'chat');
+            return [file.path];
+          case 'dragChatFiles':
+            actions.add(call);
+            return true;
+          case 'open':
+          case 'copy':
+          case 'reveal':
+            actions.add(call);
+            return null;
+          default:
+            fail('Unexpected native operation ${call.method}');
+        }
+      });
+      Future<dynamic> pick() => bridge.call('pickContentRoot', {});
+      Future<dynamic> activate(Object? path) =>
+          bridge.call('setContentRoot', {'path': path});
+      Future<dynamic> reveal(String path) =>
+          bridge.call('revealChatFile', {'path': path});
+      Future<File> attachment(Directory root) async {
+        final dir = await Directory(
+          p.join(root.path, 'Files', 'a' * 64, 'b' * 64),
+        ).create(recursive: true);
+        return File(p.join(dir.path, '文件.txt')).writeAsString('data');
+      }
+
+      final before = await attachment(original);
+      expect(await pick(), isNull);
+      selection = file.path;
+      await expectLater(pick(), throwsFormatException);
+      selection = choice.path;
+      expect(await pick(), choice.path);
+      expect(await choice.list().isEmpty, isTrue);
+      await reveal(before.path);
+      final after = await attachment(next);
+      await expectLater(reveal(after.path), throwsFormatException);
+      final link = await Link(p.join(temp.path, 'Chats')).create(next.path);
+      for (final invalid in [
+        null,
+        'Chats',
+        choice.path,
+        link.path,
+        p.join(choice.path, '..', 'Chats'),
+        r'\\server\share\Chats',
+      ]) {
+        await expectLater(activate(invalid), throwsFormatException);
+      }
+      await link.delete();
+      await reveal(before.path);
+      await activate(next.path);
+      expect((await bridge.call('info', {}))['chatRoot'], original.path);
+      await expectLater(reveal(before.path), throwsFormatException);
+      await expectLater(
+        bridge.call('captureChat', {
+          'dir': p.join(original.path, 'Files', 'Import', 'e' * 64),
+        }),
+        throwsFormatException,
+      );
+      final inbox = await Directory(
+        p.join(next.path, 'Files', 'Import', 'f' * 64),
+      ).create(recursive: true);
+      expect(await bridge.call('captureChat', {'dir': inbox.path}), 1);
+      expect(await bridge.call('paste', {'dir': inbox.path}), 1);
+      expect(await inbox.list().length, 2);
+      actions.clear();
+      await reveal(after.path);
+      await bridge.call('open', {'path': after.path});
+      await bridge.call('copy', {'path': after.path});
+      expect(
+        await bridge.call('dragChatFiles', {
+          'paths': [after.path],
+        }),
+        isTrue,
+      );
+      expect(actions.map((c) => c.method), [
+        'reveal',
+        'open',
+        'copy',
+        'dragChatFiles',
+      ]);
+      expect(actions.last.arguments, [after.path]);
+      await activate(original.path);
+      await reveal(before.path);
+      await expectLater(reveal(after.path), throwsFormatException);
+    },
+  );
+
   test('Windows capture and paste only stage the selected chat files', () async {
     final profile = await Directory.systemTemp.createTemp('syncdesk-paste-');
     final bridge = WindowsBridge(store: WindowsStore(directory: profile));

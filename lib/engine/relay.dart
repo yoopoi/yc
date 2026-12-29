@@ -75,7 +75,7 @@ class _RelayPipe {
 extension _MeshRelay on Mesh {
   bool _allowedAddress(String host) =>
       (testing
-          ? host == '127.0.0.1'
+          ? InternetAddress.tryParse(host)?.isLoopback == true
           : privateIp(host) || _linkFor(host) != null) &&
       onBoundNetwork(host);
 
@@ -572,9 +572,17 @@ extension _MeshRelay on Mesh {
   Future<void> _verifyDirect(String key, String host, int port) async {
     final peer = peers[key];
     final generation = _generation;
+    final candidateUsb = _usbLocal(host);
+    if (candidateUsb == null &&
+        peer?['reverse'] == true &&
+        _usbLocal(peer?['host']) != null) {
+      return;
+    }
     final client = _newClient(key, target: host);
     _probes.add(client);
-    _failedDirect[key] = now;
+    if (peer?['reverse'] == true || peer?['via'] != null) {
+      _failedDirect[key] = now;
+    }
     try {
       final req = await client.getUrl(endpoint(host, port, 'status'));
       if (_generation != generation || !identical(peers[key], peer)) {
@@ -589,11 +597,20 @@ extension _MeshRelay on Mesh {
       final res = await req.close().timeout(_openingTimeout);
       if (res.statusCode != 200) return;
       final stats = await body(res).timeout(_openingTimeout);
+      final usb = peer != null && _preferUsb(peer, host);
       if (active &&
           generation == _generation &&
           identical(peers[key], peer) &&
-          (peer?['reverse'] == true || peer?['via'] != null) &&
+          candidateUsb == _usbLocal(host) &&
+          (usb || peer?['reverse'] == true || peer?['via'] != null) &&
           _allowedAddress(host)) {
+        if (usb) {
+          // A successful pinned probe is the hand-off barrier. Interrupt
+          // existing streams only for this peer so their Range retries move
+          // to the verified cable. Failed probes leave Wi-Fi intact.
+          _cancelPending(key);
+          _clients.remove(key)?.close(force: true);
+        }
         _resetReverse(key);
         _clients.remove(key)?.close(force: false);
         final direct = peers[key] = {...peer!, 'host': host, 'port': port}

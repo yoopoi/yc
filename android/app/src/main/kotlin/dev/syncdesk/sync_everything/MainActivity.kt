@@ -40,7 +40,7 @@ class MainActivity : FlutterActivity() {
     private var picker: Result? = null
     private var capture: ChatCapture? = null
     private var importDir: String? = null
-    private var pendingFolder: File? = null
+    private var pendingFolder: Pair<File, Boolean>? = null
     private var pendingExport: Triple<String, Boolean, String?>? = null
     private var explanation: Dialog? = null
     private var browser: WebPreviewDialog? = null
@@ -180,10 +180,10 @@ class MainActivity : FlutterActivity() {
                 "info" -> task(reply) {
                     mapOf(
                         "platform" to "Android", "name" to device.model,
-                        "root" to shared.home.path, "chatRoot" to shared.chatRoot.path,
-                        "thumbRoot" to File(cacheDir, "Thumbnails").absolutePath,
+                        "root" to shared.home.path, "chatRoot" to shared.defaultChatRoot.path,
+                        "thumbRoot" to File(cacheDir.canonicalFile, "Thumbnails").path,
                         "sharedInboxRoot" to inbox.root.absolutePath,
-                        "syncRoot" to File(filesDir, "FolderSync").absolutePath
+                        "syncRoot" to File(filesDir.canonicalFile, "FolderSync").path
                     )
                 }
                 "save" -> task(reply) { device.save(arg("data")) }
@@ -206,7 +206,10 @@ class MainActivity : FlutterActivity() {
                 }
                 "interfaces" -> task(reply) { device.interfaces() }
                 "sharedInbox" -> task(reply) { inbox.snapshot() }
+                "clearChatExports" -> task(reply, transfers) { shared.cleanExports(all = true) }
                 "pickRoot" -> pick(reply, null)
+                "pickContentRoot" -> pick(reply, null, content = true)
+                "setContentRoot" -> task(reply) { shared.setContentRoot(arg("path")) }
                 "import" -> pick(reply, arg("dir"))
                 "captureChat" -> {
                     if (capture != null || picker != null || !visible || !hasWindowFocus()) {
@@ -375,7 +378,7 @@ class MainActivity : FlutterActivity() {
     private fun clipUris(clip: ClipData?) = if (clip == null) emptyList()
         else (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }
 
-    private fun pick(reply: Result, dir: String?) {
+    private fun pick(reply: Result, dir: String?, content: Boolean = false) {
         if (picker != null) return reply.error("busy", "已有文件选择窗口。", null)
         val intent = if (dir == null) Intent(Intent.ACTION_OPEN_DOCUMENT_TREE) else
             Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -386,7 +389,11 @@ class MainActivity : FlutterActivity() {
         picker = reply
         importDir = dir
         try {
-            startActivityForResult(intent, if (dir == null) FOLDER else IMPORT)
+            startActivityForResult(intent, when {
+                content -> CONTENT_FOLDER
+                dir == null -> FOLDER
+                else -> IMPORT
+            })
         } catch (_: Exception) {
             finishPicker { it.error("picker", "无法打开系统文件选择器。", null) }
         }
@@ -399,6 +406,14 @@ class MainActivity : FlutterActivity() {
         pendingFolder = null
         pendingExport = null
         send(reply)
+    }
+
+    private fun finishFolder(folder: File, content: Boolean) {
+        finishPicker { reply ->
+            task(reply) {
+                if (content) shared.contentFolder(folder) else shared.select(folder)
+            }
+        }
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -425,24 +440,25 @@ class MainActivity : FlutterActivity() {
                         listOfNotNull(data?.data) else emptyList()
                     finishPicker { reply -> task(reply, transfers) { shared.ingest(dir, uris) } }
                 }
-                FOLDER -> {
+                FOLDER, CONTENT_FOLDER -> {
                     val uri = data?.data
                     if (resultCode != RESULT_OK || uri == null) {
                         finishPicker { it.success(null) }
                         return
                     }
                     val folder = shared.localFolder(uri)
+                    val content = requestCode == CONTENT_FOLDER
                     if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
-                        pendingFolder = folder
-                        explainPermission()
+                        pendingFolder = folder to content
+                        explainPermission(content)
                     } else {
-                        finishPicker { reply -> task(reply) { shared.select(folder) } }
+                        finishFolder(folder, content)
                     }
                 }
                 STORAGE -> {
-                    val folder = requireNotNull(pendingFolder)
+                    val (folder, content) = requireNotNull(pendingFolder)
                     if (Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager()) {
-                        finishPicker { reply -> task(reply) { shared.select(folder) } }
+                        finishFolder(folder, content)
                     } else {
                         finishPicker { it.success(null) }
                     }
@@ -453,10 +469,11 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun explainPermission() {
+    private fun explainPermission(content: Boolean) {
         explanation = consent(
             "使用所选目录",
-            "直接管理这个目录需要系统的“所有文件访问权限”。该权限允许应用访问其他公共目录。硬传 仅共享你选择的目录。也可取消后将文件导入默认目录。",
+            if (content) "将聊天内容保存到所选目录需要系统的“所有文件访问权限”。该权限允许应用访问其他公共目录。选择存储位置不会更改共享目录，也可取消并保留原位置。"
+            else "直接管理这个目录需要系统的“所有文件访问权限”。该权限允许应用访问其他公共目录。硬传 仅共享你选择的目录。也可取消后将文件导入默认目录。",
             "前往系统设置"
         ) { accept ->
             explanation = null
@@ -519,6 +536,7 @@ class MainActivity : FlutterActivity() {
         const val IMPORT = 4532
         const val STORAGE = 4533
         const val SAVE_CHAT = 4534
+        const val CONTENT_FOLDER = 4535
     }
 }
 

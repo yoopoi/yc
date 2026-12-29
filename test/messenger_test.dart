@@ -27,6 +27,7 @@ class _App {
     switch (op) {
       case 'state':
         return {
+          'chatRoot': '/sample/Chats',
           'chatFileActions': ?chatFileActions,
           'devices': [
             {
@@ -63,6 +64,11 @@ class _App {
               if (m['peer'] == args['device']) m,
           ],
         };
+      case 'clearLocalContent':
+        messages.clear();
+        return {'count': 1};
+      case 'moveLocalContent':
+        return {'cancelled': true};
       case 'chatDraftAdd':
         if (pasteResults.isNotEmpty) return pasteResults.removeAt(0);
         return {'items': <J>[]};
@@ -140,6 +146,39 @@ Future<void> _open(WidgetTester t, _App app, double width) async {
 }
 
 void main() {
+  for (final platform in ['Windows', 'Android']) {
+    testWidgets('storage controls require confirmation on $platform', (
+      t,
+    ) async {
+      final app = _App(platform);
+      await _open(t, app, platform == 'Windows' ? 1120 : 390);
+      Future<void> tap(Finder target) async {
+        await t.ensureVisible(target);
+        await t.tap(target);
+        await t.pumpAndSettle();
+      }
+
+      Future<void> storage(String action) async {
+        await tap(find.byIcon(I.settings));
+        await tap(find.text('存储管理'));
+        await tap(find.text(action));
+      }
+
+      await storage('一键转移所有内容');
+      expect(app.sent('moveLocalContent'), isEmpty);
+      await tap(find.text('选择文件夹'));
+      expect(app.sent('moveLocalContent').single, isEmpty);
+      await storage('一键清空所有内容');
+      await tap(find.text('取消'));
+      expect(app.sent('clearLocalContent'), isEmpty);
+      await storage('一键清空所有内容');
+      await tap(find.text('确认清空'));
+      expect(app.sent('clearLocalContent').single, isEmpty);
+      expect(find.text('已清空本机内容，好友和设置已保留'), findsOneWidget);
+      await t.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
   testWidgets(
     'hidden desktop stops polling the view and refreshes on restore',
     (t) async {

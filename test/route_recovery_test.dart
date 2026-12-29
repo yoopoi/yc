@@ -10,6 +10,8 @@ import 'package:sync_everything/engine/storage.dart';
 const _loopback = '127.0.0.1';
 const _usb = {'ip': _loopback, 'name': 'USB', 'mask': '255.255.255.0'};
 const _wifi = {'ip': '127.0.0.2', 'name': 'Wi-Fi', 'mask': '255.255.255.0'};
+const _cable = {'ip': '127.0.0.9', 'name': 'rndis0', 'mask': '255.255.255.252'};
+const _remoteCable = '127.0.0.10';
 
 // Only the native interface inventory and selected faults are simulated.
 // All listeners, TLS identities, peer checks, upgrades and requests are real.
@@ -96,7 +98,7 @@ void main() {
         case 'save':
           return null;
         case 'usb':
-          return [_loopback];
+          return [_loopback, _cable['ip']!];
         default:
           throw UnsupportedError(op);
       }
@@ -187,6 +189,113 @@ void main() {
       final copy = File(p.join(a.share.root.path, 'interrupted.bin'));
       expect(await fileSha256(copy.path), await fileSha256(file.path));
       expect(await b.entries(b.id, ''), isEmpty);
+    },
+  );
+
+  test(
+    'automatic USB handoff is pinned, resumes twice and leaves other peers alone',
+    () async {
+      a.cards = [_wifi];
+      await a.refresh();
+      await a.check(c.id);
+      await pair(a, b);
+      final server = a.server;
+      final unrelated = a.remote(b.id, 'park');
+      unrelated.ignore(); // An early assertion failure may close this request.
+      await b.parked.future.timeout(const Duration(seconds: 4));
+      final file = File(p.join(c.share.root.path, 'handoff.bin'));
+      const chunk = 512 * 1024;
+      await file.writeAsBytes(
+        List<int>.generate(chunk * 3 + 43, (i) => (i * 37 + i ~/ 117) % 256),
+      );
+      c.holdFor = a.id;
+      await a.call('transfer', {
+        ...(await a.entries(c.id, '')).single,
+        'device': c.id,
+      });
+      Future<Json> task() async => (await a.snapshot())['tasks'].single;
+      Future<void> until(bool Function(Json) predicate) async {
+        final watch = Stopwatch()..start();
+        while (!predicate(await task())) {
+          if (watch.elapsed.inSeconds > 10) {
+            fail('USB handoff stalled ${await task()}, ranges ${c.ranges}');
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 30));
+        }
+      }
+
+      await until((t) => t['done'] == chunk);
+      a.cards = [_wifi, _cable];
+      await a.refresh();
+      final impostor = await HttpServer.bindSecure(_remoteCable, 0, b.tls);
+      impostor.listen(
+        (q) => fail('Unpinned peer received a request'),
+        onError: (_) {},
+      );
+      try {
+        a.notice({...c.hello, 'port': impostor.port}, _remoteCable);
+        await a.check(c.id);
+        expect(a.peers[c.id]?['host'], _loopback);
+        expect((await task())['state'], 'running');
+      } finally {
+        await impostor.close(force: true);
+      }
+
+      final cable = await HttpServer.bindSecure(_remoteCable, 0, c.tls);
+      final usbRanges = <String?>[];
+      cable.listen((q) async {
+        expect(q.connectionInfo?.remoteAddress.address, _cable['ip']);
+        expect(q.headers.value('x-peer'), a.id);
+        expect(
+          q.headers.value('authorization'),
+          'Bearer ${c.trusted[a.id]['token']}',
+        );
+        final r = q.response;
+        try {
+          if (q.uri.path != '/file') {
+            await c.servePeer(q, a.id, false);
+            return;
+          }
+          usbRanges.add(q.headers.value('range'));
+          final size = await file.length();
+          r.statusCode = 206;
+          r.contentLength = size - chunk;
+          r.headers.set(
+            'x-sync-time',
+            (await file.lastModified()).millisecondsSinceEpoch,
+          );
+          r.headers.set('content-range', 'bytes $chunk-${size - 1}/$size');
+          await r.addStream(file.openRead(chunk, chunk * 2));
+          await r.flush();
+          await c.release.future;
+        } finally {
+          await r.close().catchError((_) {});
+        }
+      }, onError: (_) {});
+      try {
+        a.notice({...c.hello, 'port': cable.port}, _remoteCable);
+        await until((t) => t['done'] == chunk * 2);
+        expect(a.peers[c.id]?['host'], _remoteCable);
+        expect(a.usesUsb(a.peers[c.id]!), isTrue);
+        expect(usbRanges, ['bytes=524288-']);
+        a.notice(c.hello, _loopback);
+        await a.check(c.id);
+        expect(a.peers[c.id]?['host'], _remoteCable);
+        a.cards = [_wifi];
+        await a.refresh();
+        await until((t) => t['state'] == 'complete');
+        expect(a.peers[c.id]?['host'], _loopback);
+        expect(a.usesUsb(a.peers[c.id]!), isFalse);
+        expect(a.server, same(server));
+        expect(c.ranges, [(true, 'bytes=0-'), (true, 'bytes=1048576-')]);
+        final copy = File(p.join(a.share.root.path, 'handoff.bin'));
+        expect(await fileSha256(copy.path), await fileSha256(file.path));
+        b.release.complete();
+        expect(await unrelated, {'old': true});
+      } finally {
+        c.release.complete();
+        await cable.close(force: true);
+      }
     },
   );
 

@@ -11,11 +11,12 @@ typedef Versions = (String?, String?);
 /// Private journal for the coordinating device. A path is acknowledged only
 /// after a verified commit, or a deliberate decision to keep distinct copies.
 class SyncStore {
-  late final Database _db;
+  Database? _connection;
+  Database get _db => _connection ?? (throw StateError('同步数据库未打开'));
   String? _root;
   Future<void> open(String? location, Directory shared) async {
     if (location == null) {
-      _db = sqlite3.openInMemory();
+      _connection = sqlite3.openInMemory();
     } else {
       if (await FileSystemEntity.isLink(location)) {
         throw const FormatException('同步记录目录不可用');
@@ -33,7 +34,7 @@ class SyncStore {
       ].any((s) => FileSystemEntity.isLinkSync(path + s))) {
         throw const FormatException('同步记录不允许使用链接');
       }
-      _db = sqlite3.open(path);
+      _connection = sqlite3.open(path);
     }
     _db.execute('''
       PRAGMA journal_mode=WAL;
@@ -113,5 +114,9 @@ class SyncStore {
   }
 
   void remove(String job) => _db.execute('DELETE FROM jobs WHERE id=?', [job]);
-  void close() => _db.close();
+  void close() {
+    _connection?.close();
+    _connection = null;
+    _root = null;
+  }
 }

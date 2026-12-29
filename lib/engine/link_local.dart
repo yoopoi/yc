@@ -219,7 +219,9 @@ extension _LinkLocal on Mesh {
     if (listener == null ||
         !active ||
         !_allowedAddress(ip) ||
-        peers[key]?['online'] == true ||
+        (peers[key]?['online'] == true &&
+            (!_usbLocals.contains(local) ||
+                _usbLocal(peers[key]?['host']) != null)) ||
         _linkProbes.length >= 4) {
       return;
     }

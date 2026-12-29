@@ -20,7 +20,10 @@ extension _Resumable on Desk {
     // Share only in-flight work across recipients. Reopening a completed hash
     // from a cache keyed only by name, size and mtime could miss an edit.
     final label = jsonEncode([file.path, item['size'], item['time']]);
-    final work = _hashes.putIfAbsent(label, () => fileSha256(file.path));
+    final work = _hashes.putIfAbsent(
+      label,
+      () => fileSha256(file.path, sizeHint: item['size']),
+    );
     try {
       final digest = await work;
       await verify();
@@ -183,7 +186,9 @@ extension _Resumable on Desk {
       }
       if (task['digest'] == null) {
         task['digest'] = digest;
-        if (output == null) await persist();
+        if (output == null) {
+          await (chat != null ? _persistInbox() : persist());
+        }
         guard();
       }
     }
