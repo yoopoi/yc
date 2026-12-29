@@ -1,0 +1,4 @@
+[mcp_servers.syncdesk]
+command = 'C:/Apps/SyncDesk/SyncDeskMcp.exe'
+args = ["--stdio", "--read-only"]
+tool_timeout_sec = 120

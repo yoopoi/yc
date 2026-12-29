@@ -1,0 +1,12 @@
+SyncDesk CAD viewer for Windows
+
+ReviewDrawing, the parser and the tile renderer were adapted from the supplied
+YiMap project (services/native-cad-core, native-engine and offline-cad).
+The engine reads model space only. External raster paths, editing, project
+storage, georeferencing and cloud features are excluded.
+
+ACadSharp 3.8.86, including YiMap's local modifications (base 697f6e680abcf80c9457a486b71e74e3f7652f84)
+CSUtilities (319efd226e116da5e15b4a74e9a7f8469248a535)
+SkiaSharp 4.150.1
+NetTopologySuite 2.6.0
+The respective third-party license texts accompany this file in licenses/.

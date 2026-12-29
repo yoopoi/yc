@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <CopyOutputSymbolsToPublishDirectory>false</CopyOutputSymbolsToPublishDirectory>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <DefineConstants>$(DefineConstants);YIMAP_MOBILE</DefineConstants>
+    <DebugType>none</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="*.cs;Engine/*.cs" />
+    <ProjectReference Include="ACadSharp/ACadSharp.csproj" />
+    <PackageReference Include="NetTopologySuite" Version="2.6.0" />
+    <PackageReference Include="SkiaSharp" Version="4.150.1" />
+    <Using Include="YiMap.Geospatial" />
+    <CadLicense Include="licenses/*.txt" />
+  </ItemGroup>
+  <!-- Single-file publish can prune sidecar files when the main EXE is
+       up to date. Restore native Skia and notices on every publish. -->
+  <Target Name="IncludeCadSidecars" AfterTargets="Publish">
+    <ItemGroup>
+      <RuntimeNotice Include="%(ResolvedRuntimePack.PackageDirectory)/LICENSE.TXT;%(ResolvedRuntimePack.PackageDirectory)/THIRD-PARTY-NOTICES.TXT"
+        Condition="'%(ResolvedRuntimePack.FrameworkName)' == 'Microsoft.NETCore.App'" />
+    </ItemGroup>
+    <Copy SourceFiles="$(TargetDir)libSkiaSharp.dll;NOTICE.txt" DestinationFolder="$(PublishDir)" />
+    <Copy SourceFiles="@(CadLicense)" DestinationFolder="$(PublishDir)licenses/" />
+    <Copy SourceFiles="@(RuntimeNotice)" DestinationFolder="$(PublishDir)licenses/dotnet/" />
+  </Target>
+</Project>

@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <DefineConstants>$(DefineConstants);YIMAP_MOBILE;SYNCDESK_ANDROID</DefineConstants>
+    <DebugType>none</DebugType>
+    <CadSource>$(MSBuildThisFileDirectory)../../../desktop/cad</CadSource>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="EntryPoints.cs" />
+    <Compile Include="$(CadSource)/DrawingReader.cs;$(CadSource)/ReviewDrawing.cs;$(CadSource)/Engine/*.cs" />
+    <ProjectReference Include="$(CadSource)/ACadSharp/ACadSharp.csproj" />
+    <PackageReference Include="NetTopologySuite" Version="2.6.0" />
+    <PackageReference Include="SkiaSharp" Version="4.150.1" />
+    <Using Include="YiMap.Geospatial" />
+  </ItemGroup>
+</Project>

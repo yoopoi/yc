@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Version>3.8.86</Version>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <SourceZip>$(MSBuildThisFileDirectory)../../../vendor/windows/ACadSharp-3.8.86.src.zip</SourceZip>
+  </PropertyGroup>
+  <!-- The snapshot contains C# sources and notices only. No upstream build
+       scripts, signing keys, package configuration or binaries are included. -->
+  <Target Name="ExtractSources" Inputs="$(SourceZip)" Outputs="$(IntermediateOutputPath)source.stamp">
+    <Unzip SourceFiles="$(SourceZip)" DestinationFolder="$(IntermediateOutputPath)src" />
+    <Touch Files="$(IntermediateOutputPath)source.stamp" AlwaysCreate="true" />
+  </Target>
+  <Target Name="CompileSources" BeforeTargets="CoreCompile" DependsOnTargets="ExtractSources">
+    <ItemGroup>
+      <!-- Make the comment-run fix visible and reproducible without editing
+           the original ACadSharp source archive. -->
+      <Compile Include="$(IntermediateOutputPath)src/**/*.cs"
+               Exclude="$(IntermediateOutputPath)src/ACadSharp/IO/DXF/DxfStreamReader/DxfStreamReaderBase.cs" />
+      <Compile Include="DxfStreamReaderBase.cs" />
+    </ItemGroup>
+  </Target>
+</Project>

@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <base href="/">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>SyncDesk</title>
+  <style>
+    :root {
+      --surface: #ffffff;
+      --title-bar: #eff4fc;
+      --ink: #253653;
+      --secondary: #536681;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --surface: #101722;
+        --title-bar: #141d2b;
+        --ink: #e7effd;
+        --secondary: #acbcd2;
+      }
+    }
+    html, body { margin: 0; background: var(--surface); }
+    #drag {
+      position: fixed; z-index: 10000; top: 0; left: 0; right: 142px;
+      height: 40px; -webkit-app-region: drag;
+    }
+    #loading {
+      position: fixed; inset: 0; display: grid; place-items: center;
+      font: 14px 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
+      color: var(--secondary); user-select: none;
+    }
+    #loading header {
+      position: absolute; inset: 0 0 auto; height: 40px;
+      display: flex; align-items: center; gap: 8px; padding-left: 16px;
+      background: var(--title-bar); color: var(--ink); font-size: 13px; font-weight: 600;
+    }
+    #loading div { display: grid; justify-items: center; gap: 16px; }
+  </style>
+</head>
+<body>
+  <div id="loading">
+    <header><img src="favicon.png" width="21" height="21" alt="">SyncDesk</header>
+    <div role="status"><img src="favicon.png" width="48" height="48" alt="">正在启动…</div>
+  </div>
+  <div id="drag"></div>
+  <script src="flutter_bootstrap.js" async></script>
+</body>
+</html>

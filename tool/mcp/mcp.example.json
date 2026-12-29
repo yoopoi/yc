@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "syncdesk": {
+      "command": "C:/Apps/SyncDesk/SyncDeskMcp.exe",
+      "args": [
+        "--stdio",
+        "--read-only"
+      ]
+    }
+  }
+}
