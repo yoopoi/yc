@@ -240,6 +240,9 @@ final class WindowsBridge {
       case 'clipboardWrite':
         return _helpers.clipboard(op == 'clipboardWrite' ? args : null);
       case 'thumbnail':
+        if (args['metadata'] == true) {
+          return _helpers.thumbnailInfo(args['path'], args['size'] ?? 160);
+        }
         return _helpers.thumbnail(args['path'], args['size'] ?? 160);
       case 'pdfOpen':
       case 'pdfPage':

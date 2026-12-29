@@ -1,9 +1,11 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
+import 'package:sync_everything/bridge/windows_helpers.dart';
 import 'package:sync_everything/bridge/windows_photo.dart';
 
 void main() {
@@ -51,6 +53,25 @@ void main() {
     expect(data?.take(2), [0xff, 0xd8]);
     expect(await dimensions(data), (128, 128));
   }, skip: bin.isEmpty);
+
+  if (bin.isNotEmpty && File(p.join(bin, 'thumbnail.exe')).existsSync()) {
+    test(
+      'camera JPEG yields a thumbnail without a RAW container codec',
+      () async {
+        final helpers = WindowsHelpers(staging, binaries: Directory(bin));
+        addTearDown(helpers.close);
+        final original = await File(
+          'assets/brand/syncdesk.png',
+        ).copy(p.join(staging.path, 'original.png'));
+        final jpeg = await windowsPhotoPreview(original, 384);
+        final source = File(p.join(staging.path, 'sample.cr3'));
+        await source.writeAsBytes([...List<int>.filled(64, 0), ...jpeg!]);
+        final image = await helpers.thumbnail(source.path, 192);
+        expect(await dimensions(base64Decode(image!)), (192, 192));
+        expect(await source.length(), jpeg.length + 64);
+      },
+    );
+  }
 
   // Optional AndroidX fixtures on a host with the corresponding Windows codecs.
   if (bin.isNotEmpty && fixtures.isNotEmpty) {

@@ -203,6 +203,27 @@ extension _ChatSelection on _ConversationState {
                     child: Center(child: txt('正在处理…', c: sub, size: 13)),
                   )
                 else ...[
+                  if (one != null)
+                    slot(
+                      action(
+                        I.star,
+                        one['favorite'] == true ? '取消收藏' : '收藏',
+                        () async {
+                          _endSelection();
+                          await _favorite(one);
+                        },
+                        blue,
+                      ),
+                    ),
+                  if (one != null &&
+                      _canDragOut(one) &&
+                      host.me['platform'] == 'Android')
+                    slot(
+                      action(I.share, '保存/分享', () {
+                        _endSelection();
+                        host._exportOptions(one);
+                      }, blue),
+                    ),
                   if (one != null && one['kind'] == 'text')
                     slot(
                       action(I.copy, '复制消息', () {
@@ -239,7 +260,9 @@ extension _ChatSelection on _ConversationState {
                       I.trash2,
                       one == null ? '批量删除' : '删除',
                       rows.isNotEmpty
-                          ? () => _useSelection(() => _deleteRows(rows))
+                          ? () => _useSelection(() async {
+                              await _deleteRows(rows);
+                            })
                           : null,
                       red,
                     ),

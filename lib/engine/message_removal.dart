@@ -96,6 +96,9 @@ extension _MessageRemoval on Desk {
       await persist();
     }
     await _store.eraseMessages(peer, id, ids.toList());
+    for (final token in files) {
+      _covers.discard(_chatCoverKey(peer, token));
+    }
     // Deleting a predecessor may unblock a later queued text.
     _flushTexts(peer);
     return {'count': ids.length};

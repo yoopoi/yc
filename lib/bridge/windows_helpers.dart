@@ -8,6 +8,7 @@ import 'package:path/path.dart' as p;
 
 import '../engine/storage.dart';
 import '../photo_formats.dart';
+import '../viewers/media/raw_preview.dart';
 
 /// The same isolated .NET readers as the desktop application. Paths are sent
 /// over stdin, never interpolated into shell commands or command-line options.
@@ -69,6 +70,37 @@ final class WindowsHelpers {
   }
 
   Future<String?> thumbnail(String path, int size) async {
+    final String? image = (await thumbnailInfo(path, size))?['data'];
+    final ext = p.extension(path).toLowerCase();
+    if (image != null ||
+        size <= 0 ||
+        ext.length < 2 ||
+        !rawExtensions.contains(ext.substring(1))) {
+      return image;
+    }
+    // Some RAW containers have a usable camera JPEG but no installed codec.
+    // Only stage that bounded JPEG, never a second copy of the RAW file.
+    try {
+      final source = await DropSource(path).describe();
+      if (source['dir'] == true || source['size'] > 256 << 20) return null;
+      final jpeg = await embeddedRawPreview(File(path));
+      if (jpeg == null) return null;
+      final folder = await Directory.systemTemp.createTemp('hardphoto-');
+      final preview = File(p.join(folder.path, 'preview.jpg'));
+      try {
+        await preview.create(exclusive: true);
+        await preview.writeAsBytes(jpeg);
+        return (await thumbnailInfo(preview.path, size))?['data'];
+      } finally {
+        if (await preview.exists()) await preview.delete();
+        await folder.delete();
+      }
+    } on Exception {
+      return null;
+    }
+  }
+
+  Future<Json?> thumbnailInfo(String path, int size) async {
     final kind = switch (p.extension(path).toLowerCase()) {
       '.pdf' => 'pdf',
       '.png' ||
@@ -114,12 +146,21 @@ final class WindowsHelpers {
       _thumbnails.add(worker);
       worker.idle?.cancel();
       try {
+        final op = kind == 'video' ? 'videoInfo' : kind;
         final line = await worker.request(
-          '$kind\t${min(size, 256)}\t$path',
+          '$op\t${min(size, 256)}\t$path',
           worker.line,
           seconds: 8,
         );
-        return _validPng(line) ? line : null;
+        final separator = kind == 'video' ? line.indexOf('\t') : -1;
+        final image = line.substring(separator + 1);
+        final duration = separator > 0
+            ? int.tryParse(line.substring(0, separator))
+            : null;
+        return {
+          if (_validPng(image)) 'data': image,
+          if (duration != null && duration > 0) 'durationMs': duration,
+        };
       } finally {
         void retire() {
           _thumbnails.remove(worker);

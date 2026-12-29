@@ -559,22 +559,82 @@ extension _Chat on Desk {
   Future<Json> _chatRpc(String op, String peer, Json a) async {
     if (!validId(peer)) throw const FormatException('请选择会话设备');
     if (_chats == null) throw const FormatException('本机聊天存储不可用');
-    if (op == 'chatList') {
-      final rows = _store.list(peer, before: a['before']);
-      if (a['before'] == null) _store.read(peer);
+    if (op == 'chatSearch') {
+      // The caller can narrow the scope, but cannot supply its own list
+      // of allowed conversations. A paired device can be offline.
+      final grants = <String, dynamic>{id: null, ...trusted};
+      final page = await _store.search(a, grants.keys.toSet());
       return {
-        'messages': [for (final row in rows) _present(row)],
+        ...page,
+        'messages': [
+          for (final Json row in page['messages'])
+            if (_canChatWith(row['peer']) &&
+                identical(grants[row['peer']], trusted[row['peer']]))
+              _present(row),
+        ],
       };
     }
-    if (op == 'chatOpen' || op == 'chatPreview' || op == 'chatReveal') {
+    if (op == 'chatList') {
+      if (!_canChatWith(peer)) {
+        return {'messages': <Json>[], 'newer': false};
+      }
+      final before = a['before'], after = a['after'];
+      if (before != null && !validId(before) ||
+          after != null && !validId(after)) {
+        throw const FormatException('分页位置无效');
+      }
+      final rows = _store.list(
+        peer,
+        before: before,
+        after: after,
+        limit: after == null ? 100 : 101,
+      );
+      if (before == null && after == null) _store.read(peer);
+      return {
+        'messages': [
+          for (final row in rows.take(100))
+            _present({'favorite': false, ...row}),
+        ],
+        'newer': after != null && rows.length > 100,
+      };
+    }
+    if (!_canChatWith(peer)) throw const FormatException('请先配对设备');
+    if (op == 'chatLocate' || op == 'chatFavorite') {
+      final token = a['id'];
+      if (!validId(token)) throw const FormatException('消息无效');
+      if (op == 'chatFavorite') {
+        final value = a['value'];
+        if (value is! bool) throw const FormatException('请选择收藏状态');
+        _store.setFavorite(peer, token, value);
+        return {'favorite': value};
+      }
+      final page = _store.locate(peer, token);
+      return {
+        ...page,
+        'messages': [
+          for (final Json row in page['messages'])
+            _present({'favorite': false, ...row}),
+        ],
+      };
+    }
+    if (op == 'chatOpen' ||
+        op == 'chatPreview' ||
+        op == 'chatReveal' ||
+        op == 'chatUsed') {
       if (op == 'chatReveal' && !_chatActions.contains(ChatFileAction.reveal)) {
         throw const FormatException('此设备不支持在文件管理器中显示附件');
       }
       final token = a['id'];
       if (!validId(token)) throw const FormatException('附件无效');
       final file = await _chatPreviewFile(peer, token);
+      if (!_canChatWith(peer)) throw const FormatException('设备已取消配对');
+      if (op == 'chatUsed') {
+        _store.markUsed(peer, token, now);
+        return {};
+      }
       if (op == 'chatPreview') {
         final length = await file.length();
+        if (a['record'] != false) _store.markUsed(peer, token, now);
         final ticket = randomKey();
         if (_chatLinks.length >= 80) _chatLinks.remove(_chatLinks.keys.first);
         _chatLinks[ticket] = (peer, token);
@@ -587,9 +647,9 @@ extension _Chat on Desk {
       await native(op == 'chatReveal' ? 'revealChatFile' : 'open', {
         'path': file.path,
       });
+      _chats?.markUsed(peer, token, now);
       return {};
     }
-    if (!_canChatWith(peer)) throw const FormatException('请先配对设备');
     if (op == 'chatForward') return _forwardChat(peer, a);
     if (op == 'chatDrop') return _dropChatFiles(peer, a);
     if (op == 'chatRetry') {

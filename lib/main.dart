@@ -11,6 +11,7 @@ import 'bridge/android.dart'
     if (dart.library.js_interop) 'bridge/web.dart'
     as api;
 import 'thumbnail_format.dart';
+import 'chat_types.dart' show chatFileType;
 import 'platforms.dart';
 import 'bridge/drop_stub.dart'
     if (dart.library.js_interop) 'bridge/drop_web.dart';
@@ -38,6 +39,9 @@ part 'ui/shared_files.dart';
 part 'ui/pairing.dart';
 part 'ui/terminal_access.dart';
 part 'ui/chat.dart';
+part 'ui/chat_library.dart';
+part 'ui/chat_media.dart';
+part 'ui/chat_history.dart';
 part 'ui/chat_selection.dart';
 part 'ui/chat_drag.dart';
 part 'ui/messenger.dart';
@@ -213,6 +217,9 @@ class _Workspace extends State<Workspace> {
   final _pendingCancels = <String>{};
   final _pendingSync = <String>{};
   final _chatDrafts = <String, String>{};
+  int _locationChange = 0;
+  (String, String)? _nextLocation;
+  bool _libraryActive = false;
   VoidCallback? _cancelMessageSelection;
   List<J> get offers => List<J>.from(state['offers'] ?? []);
   List<J> get recent => List<J>.from(state['recent'] ?? []);
@@ -443,6 +450,7 @@ class _Workspace extends State<Workspace> {
       _drag.dispose();
     }
     _book.scroll.dispose();
+    _thumbnails.clear();
     life?.dispose();
     timer?.cancel();
     hide?.cancel();
@@ -822,6 +830,8 @@ class _Workspace extends State<Workspace> {
       controller: search,
       focusNode: searchFocus,
       onChanged: (v) => setState(() => query = v.trim().toLowerCase()),
+      onSubmitted: page == 'chat' ? (_) => _globalSearch() : null,
+      textInputAction: page == 'chat' ? TextInputAction.search : null,
       placeholder: hint,
       placeholderStyle: style(13, sub),
       style: style(14),
@@ -829,7 +839,11 @@ class _Workspace extends State<Workspace> {
       padding: const EdgeInsets.symmetric(horizontal: 9),
       prefix: Padding(
         padding: const EdgeInsets.only(left: 12),
-        child: Icon(I.search, color: sub, size: 16),
+        child: Icon(
+          page == 'chat' ? I.messagesSquare : I.search,
+          color: sub,
+          size: 16,
+        ),
       ),
       suffix: query.isEmpty
           ? null

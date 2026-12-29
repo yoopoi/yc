@@ -101,8 +101,8 @@ extension _ChatDrag on _ConversationState {
     }
   }
 
-  Widget _draggableMessage(J row, Widget child) {
-    final rows = _selecting ? _selectedRows : [row];
+  Widget _draggableMessage(J row, Widget child, [List<J>? group]) {
+    final rows = group ?? (_selecting ? _selectedRows : [row]);
     if (rows.isEmpty) return child;
     final canExport = _dragOut && rows.every(_canDragOut);
     final canForward =

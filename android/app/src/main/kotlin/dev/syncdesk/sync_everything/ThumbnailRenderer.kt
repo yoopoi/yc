@@ -31,8 +31,12 @@ internal class ThumbnailRenderer {
         previews.shutdownNow()
     }
 
-    fun request(size: Int, source: () -> File, complete: (String?) -> Unit) =
-        submit(thumbnails, complete) { render(source(), size.coerceIn(1, 512)) }
+    fun request(size: Int, source: () -> File, metadata: Boolean, complete: (Any?) -> Unit) =
+        submit(thumbnails, complete) {
+            var durationMs = 0L
+            val image = render(source(), size.coerceIn(1, 512)) { durationMs = it }
+            if (metadata) mapOf("data" to image, "durationMs" to durationMs) else image
+        }
 
     fun preview(cache: File, path: String, side: Int, complete: (ByteArray?) -> Unit) =
         submit(previews, complete) { PhotoDecoder.preview(cache, path, side) }
@@ -55,12 +59,12 @@ internal class ThumbnailRenderer {
         }
     }
 
-    private fun render(file: File, side: Int): String? {
+    private fun render(file: File, side: Int, duration: (Long) -> Unit): String? {
         val length = file.length()
         if (length <= 0) return null
         var bitmap = when (file.extension.lowercase()) {
             "mp4", "m4v", "webm", "mov", "mkv", "avi", "mpeg", "mpg", "3gp", "3gpp",
-            "3g2", "ts", "m2ts", "wmv", "flv", "ogv" -> video(file, side)
+            "3g2", "ts", "m2ts", "wmv", "flv", "ogv" -> video(file, side, duration)
             "pdf" -> if (length <= 512L * 1024 * 1024) pdf(file, side) else null
             else -> PhotoDecoder.thumbnail(file, side)
         } ?: return null
@@ -96,12 +100,13 @@ internal class ThumbnailRenderer {
         }
     }
 
-    private fun video(file: File, side: Int): Bitmap? {
+    private fun video(file: File, side: Int, duration: (Long) -> Unit): Bitmap? {
         val reader = MediaMetadataRetriever()
         try {
             FileInputStream(file).use { reader.setDataSource(it.fd) }
             val durationMs = reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 ?.toLongOrNull() ?: 0L
+            duration(durationMs)
             val timeUs = durationMs.coerceIn(0, 20_000) * 100
             val option = MediaMetadataRetriever.OPTION_CLOSEST_SYNC
             if (Build.VERSION.SDK_INT >= 27) {

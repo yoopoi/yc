@@ -1,53 +1,10 @@
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/gestures.dart';
 
+import '../chat_types.dart' show chatLinks;
 import 'kit.dart';
 
-final _address = RegExp(
-  r'''(?:https?://|www\.)[^\s<>"'\\\u0000-\u001f\u007f，。！？；：【】（）《》“”‘’、]+''',
-  caseSensitive: false,
-);
-final _trailing = RegExp(r'[.,;!?:]+$');
-final _prefix = RegExp(r'[a-zA-Z0-9_.@:/\\-]');
-
-/// Indices refer to the original message. Copying and forwarding never use the
-/// presentation text or the inferred scheme of a www link.
-Iterable<({int start, int end, String url})> chatLinks(String text) sync* {
-  for (final match in _address.allMatches(text)) {
-    if (match.start > 0 && _prefix.hasMatch(text[match.start - 1])) continue;
-    var display = match[0]!.replaceFirst(_trailing, '');
-    for (final (left, right) in [('(', ')'), ('[', ']'), ('{', '}')]) {
-      final excess =
-          right.allMatches(display).length - left.allMatches(display).length;
-      for (int i = 0; i < excess && display.endsWith(right); i++) {
-        display = display.substring(0, display.length - 1);
-      }
-    }
-    if (display.length > 4096 ||
-        text.startsWith('\\', match.start + display.length)) {
-      continue;
-    }
-    final url = display.toLowerCase().startsWith('www.')
-        ? 'https://$display'
-        : display;
-    final uri = Uri.tryParse(url);
-    if (uri == null ||
-        !uri.hasAuthority ||
-        uri.userInfo.isNotEmpty ||
-        uri.host.isEmpty ||
-        uri.authority.contains('@') ||
-        !const {'http', 'https'}.contains(uri.scheme) ||
-        uri.port < 1 ||
-        uri.port > 65535) {
-      continue;
-    }
-    yield (
-      start: match.start,
-      end: match.start + display.length,
-      url: uri.toString(),
-    );
-  }
-}
+export '../chat_types.dart' show chatLinks;
 
 class ChatMessageText extends StatefulWidget {
   const ChatMessageText({

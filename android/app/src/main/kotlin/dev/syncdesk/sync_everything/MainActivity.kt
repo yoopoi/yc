@@ -28,6 +28,7 @@ import java.util.concurrent.Executors
 class MainActivity : FlutterActivity() {
     private val device by lazy { Device(applicationContext) }
     private val shared by lazy { SharedFiles(applicationContext) }
+    private val chatExport by lazy { ChatExport(applicationContext, shared) }
     private val inbox by lazy { SharedInbox(applicationContext, shared) }
     private val thumbnails = ThumbnailRenderer()
     private val pdf = PdfPages { shared.pdfSource(it) }
@@ -39,6 +40,7 @@ class MainActivity : FlutterActivity() {
     private var picker: Result? = null
     private var importDir: String? = null
     private var pendingFolder: File? = null
+    private var pendingExport: Triple<String, Boolean, String?>? = null
     private var explanation: Dialog? = null
     private var browser: WebPreviewDialog? = null
     private val bluetooth by lazy { BluetoothLink(this) }
@@ -210,6 +212,9 @@ class MainActivity : FlutterActivity() {
                     task(reply, transfers) { shared.ingest(arg("dir"), sources) }
                 }
                 "copy", "open" -> export(reply, arg("path"), call.method == "copy")
+                "chatExport" -> exportChat(
+                    reply, arg("path"), arg("action"), call.argument<String>("kind")
+                )
                 "viewerCache" -> reply.success(cacheDir.canonicalPath)
                 "openWebLink", "openHtmlFile" -> openPage(call, reply)
                 "pdfOpen", "pdfPage", "pdfClose" -> pdf.handle(call, reply)
@@ -222,6 +227,7 @@ class MainActivity : FlutterActivity() {
                 "thumbnail" -> thumbnails.request(
                     call.argument<Number>("size")?.toInt() ?: 192,
                     source = { shared.readable(arg("path")) },
+                    metadata = call.argument<Boolean>("metadata") == true,
                     complete = { reply.success(it) }
                 )
                 else -> reply.notImplemented()
@@ -279,9 +285,36 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun export(reply: Result, path: String, copying: Boolean) {
+    private fun exportChat(reply: Result, path: String, action: String, kind: String?) {
+        if (action == "share") return export(reply, path, false, true, kind)
+        require(action == "album" || action == "downloads")
+        val album = action == "album"
+        if (Build.VERSION.SDK_INT >= 29) {
+            task(reply, transfers) { chatExport.save(path, album, kind) }
+            return
+        }
+        // Old releases need user-selected storage. No blanket write grant.
+        if (picker != null) return reply.error("busy", "已有文件选择窗口。", null)
+        picker = reply
+        pendingExport = Triple(path, album, kind)
+        try {
+            val file = File(path)
+            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = chatExport.mime(file, kind)
+                putExtra(Intent.EXTRA_TITLE, file.name)
+            }, SAVE_CHAT)
+        } catch (_: Exception) {
+            finishPicker { it.error("file", "无法打开系统保存窗口。", null) }
+        }
+    }
+
+    private fun export(
+        reply: Result, path: String, copying: Boolean, sharing: Boolean = false, kind: String? = null
+    ) {
         transfers.execute {
             val uri = try {
+                if (sharing) chatExport.attachment(path)
                 shared.export(path)
             } catch (_: Exception) {
                 reply.error("file", "无法读取文件或创建共享副本，请检查剩余空间。", null)
@@ -293,6 +326,16 @@ class MainActivity : FlutterActivity() {
                     val clip = ClipData.newUri(contentResolver, File(path).name, uri)
                     if (copying) {
                         clipboard.setPrimaryClip(clip)
+                    } else if (sharing) {
+                        val send = Intent(Intent.ACTION_SEND).apply {
+                            type = chatExport.mime(File(path), kind)
+                            putExtra(Intent.EXTRA_STREAM, uri)
+                            clipData = clip
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        startActivity(Intent.createChooser(send, "分享文件").apply {
+                            putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, arrayOf(componentName))
+                        })
                     } else {
                         startActivity(Intent(Intent.ACTION_VIEW).apply {
                             setDataAndType(uri, contentResolver.getType(uri) ?: "application/octet-stream")
@@ -300,9 +343,9 @@ class MainActivity : FlutterActivity() {
                             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                         })
                     }
-                    reply.success(null)
+                    reply.success(if (sharing) File(path).name else null)
                 } catch (_: Exception) {
-                    reply.error("external", "无法复制或打开文件，请检查是否有支持此格式的应用。", null)
+                    reply.error("external", "无法处理文件，请检查是否有支持此格式的应用。", null)
                 }
             }
         }
@@ -333,6 +376,7 @@ class MainActivity : FlutterActivity() {
         picker = null
         importDir = null
         pendingFolder = null
+        pendingExport = null
         send(reply)
     }
 
@@ -342,6 +386,14 @@ class MainActivity : FlutterActivity() {
         if (picker == null) return
         try {
             when (requestCode) {
+                SAVE_CHAT -> {
+                    val (path, album, kind) = requireNotNull(pendingExport)
+                    val uri = data?.data
+                    finishPicker { reply ->
+                        if (resultCode != RESULT_OK || uri == null) reply.success(null)
+                        else task(reply, transfers) { chatExport.save(path, album, kind, uri) }
+                    }
+                }
                 IMPORT -> {
                     val dir = requireNotNull(importDir)
                     val uris = if (resultCode == RESULT_OK) clipUris(data?.clipData) +
@@ -441,6 +493,7 @@ class MainActivity : FlutterActivity() {
         const val FOLDER = 4531
         const val IMPORT = 4532
         const val STORAGE = 4533
+        const val SAVE_CHAT = 4534
     }
 }
 

@@ -74,11 +74,13 @@ class MediaView extends StatefulWidget {
     required this.name,
     required this.url,
     this.subtitleUrl,
+    this.onPhotoSwipe,
   });
 
   final String name;
   final String url;
   final String? subtitleUrl;
+  final ValueChanged<bool>? onPhotoSwipe;
 
   @override
   State<MediaView> createState() => _MediaViewState();

@@ -89,12 +89,14 @@ internal static class Thumbnail
         }
     }
 
-    private static byte[] Decode(string kind, string path, uint size)
+    private static byte[] Decode(string kind, string path, uint size, out long durationMs)
     {
+        durationMs = 0;
         var file = Complete(StorageFile.GetFileFromPathAsync(path));
         if (kind == "video")
         {
             var clip = Complete(MediaClip.CreateFromFileAsync(file));
+            durationMs = clip.OriginalDuration.Ticks / TimeSpan.TicksPerMillisecond;
             var info = clip.GetVideoEncodingProperties();
             uint w, h;
             Fit(info.Width, info.Height, size, out w, out h);
@@ -238,16 +240,21 @@ internal static class Thumbnail
                 uint size;
                 if (fields.Length != 3 || !uint.TryParse(fields[1], out size) || size < 1 || size > 256)
                     return 1;
+                var metadata = fields[0] == "videoInfo";
+                long durationMs = 0;
+                string encoded;
                 try
                 {
-                    var image = Decode(fields[0], fields[2], size);
-                    output.WriteLine(Convert.ToBase64String(image));
+                    var image = Decode(metadata ? "video" : fields[0], fields[2], size, out durationMs);
+                    encoded = Convert.ToBase64String(image);
                 }
                 catch (Exception)
                 {
                     // A missing codec, corrupt file or locked PDF is a cache miss.
-                    output.WriteLine();
+                    encoded = "";
                 }
+                if (metadata) output.Write(durationMs.ToString(System.Globalization.CultureInfo.InvariantCulture) + "\t");
+                output.WriteLine(encoded);
             }
         }
         return 0;

@@ -21,6 +21,7 @@ import 'sync_store.dart';
 import 'thumbnail_store.dart';
 
 part 'chat.dart';
+part 'chat_media.dart';
 part 'contact_name.dart';
 part 'message_removal.dart';
 part 'mcp.dart';
@@ -835,6 +836,13 @@ class Desk extends Mesh {
       case 'cancelExport':
         _exports[a['token']]?['cancelled'] = true;
         return {};
+      case 'chatThumbnail':
+      case 'chatExport':
+        return _chatMedia(op, a);
+      case 'chatSearch':
+      case 'chatLocate':
+      case 'chatFavorite':
+      case 'chatUsed':
       case 'chatList':
       case 'chatImport':
       case 'chatDrop':

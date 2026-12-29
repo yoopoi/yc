@@ -6,7 +6,7 @@ import 'tools.dart';
 const _modern = '2026-07-28';
 const _legacy = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const _metaVersion = 'io.modelcontextprotocol/protocolVersion';
-const _server = {'name': 'syncdesk', 'title': '硬传', 'version': '0.3.8'};
+const _server = {'name': 'syncdesk', 'title': '硬传', 'version': '0.4.0'};
 const _capabilities = {
   'tools': {'listChanged': false},
 };

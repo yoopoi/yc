@@ -27,6 +27,8 @@ class _PhotoState extends State<_Photo> {
   bool get _light => _lightOverride ?? (widget.ext == 'svg' || !ui.darkMode);
   int _turns = 0;
   Offset? _tap;
+  Offset? _swipeOrigin;
+  Offset _swipe = Offset.zero;
 
   @override
   void initState() {
@@ -151,6 +153,27 @@ class _PhotoState extends State<_Photo> {
         onDoubleTap: () => _zoom(_scale > 1.01 ? 1 : 2.5, _tap),
         child: InteractiveViewer(
           transformationController: _transform,
+          onInteractionStart: (details) {
+            _swipe = Offset.zero;
+            _swipeOrigin = details.pointerCount == 1 && _scale <= 1.01
+                ? details.focalPoint
+                : null;
+          },
+          onInteractionUpdate: (details) {
+            if (details.pointerCount != 1 || _scale > 1.01) _swipeOrigin = null;
+            if (_swipeOrigin != null) {
+              _swipe = details.focalPoint - _swipeOrigin!;
+            }
+          },
+          onInteractionEnd: (_) {
+            if (_swipeOrigin != null &&
+                _scale <= 1.01 &&
+                _swipe.dx.abs() >= 48 &&
+                _swipe.dx.abs() > _swipe.dy.abs() * 1.5) {
+              widget.file.onPhotoSwipe?.call(_swipe.dx < 0);
+            }
+            _swipeOrigin = null;
+          },
           maxScale: 10,
           minScale: 1,
           trackpadScrollCausesScale: true,
@@ -163,7 +186,7 @@ class _PhotoState extends State<_Photo> {
                     errorBuilder: _decodeFailed,
                   )
                 : TickerMode(
-                    enabled: _playing,
+                    enabled: _playing && !ui.reduceMotion,
                     child: Image(
                       image: _image!,
                       fit: BoxFit.contain,
@@ -204,7 +227,8 @@ class _PhotoState extends State<_Photo> {
                 child: Wrap(
                   alignment: WrapAlignment.center,
                   children: [
-                    if (const {'gif', 'webp', 'apng'}.contains(widget.ext))
+                    if (!ui.reduceMotion &&
+                        const {'gif', 'webp', 'apng'}.contains(widget.ext))
                       _Action(
                         _playing ? '暂停动画' : '继续动画',
                         () => setState(() => _playing = !_playing),

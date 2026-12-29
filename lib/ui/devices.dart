@@ -426,7 +426,7 @@ extension _Devices on _Workspace {
       space,
       txt('远程写入需在设备详情中单独授权。Android 端退到后台后会暂停共享。', c: sub, size: 13, lines: 4),
       space,
-      txt('硬传   0.3.8', size: 12, c: sub),
+      txt('硬传   0.4.0', size: 12, c: sub),
     ],
   );
   Future<void> nearby() async {

@@ -266,6 +266,20 @@ extension _Explorer on _Workspace {
     final args = {'device': peer, 'id': message};
     final result = await run('chatPreview', args);
     if (result == null || !mounted || result['url'] is! String) return;
+    if (chatFileType(result['name']) == 'image' &&
+        supportsMedia(result['name'])) {
+      await Navigator.push<void>(
+        context,
+        CupertinoPageRoute(
+          builder: (_) => _ChatGallery(
+            host: this,
+            peer: peer,
+            first: {...result, 'id': message},
+          ),
+        ),
+      );
+      return;
+    }
     if (!kIsWeb &&
         me['platform'] == 'Windows' &&
         isWindowsPlaybackFile(result['name'])) {

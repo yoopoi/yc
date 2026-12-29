@@ -192,8 +192,38 @@ extension _Chat on _Workspace {
           ),
           Padding(
             padding: const EdgeInsets.fromLTRB(14, 3, 14, 13),
-            child: searchBox('搜索会话'),
+            child: Row(
+              children: [
+                Expanded(child: searchBox('搜索会话')),
+                const SizedBox(width: 4),
+                KeyedSubtree(
+                  key: const ValueKey('chat-global-search'),
+                  child: iconBtn(
+                    I.search,
+                    '全局搜索',
+                    _globalSearch,
+                    small: wide,
+                    c: blue,
+                  ),
+                ),
+              ],
+            ),
           ),
+          if (query.isNotEmpty)
+            Hit(
+              Padding(
+                padding: const EdgeInsets.fromLTRB(18, 4, 14, 12),
+                child: Row(
+                  children: [
+                    Icon(I.history, size: 17, color: blue),
+                    gap,
+                    Expanded(child: txt('查找全部聊天记录和文件', size: 13, c: blue)),
+                    Icon(I.chevronRight, color: sub, size: 15),
+                  ],
+                ),
+              ),
+              _globalSearch,
+            ),
           Expanded(
             child: visible.isEmpty
                 ? Center(
@@ -256,7 +286,7 @@ extension _Chat on _Workspace {
     );
     if (here.device.isEmpty) return list;
     final thread = _Conversation(
-      key: ValueKey(here.device),
+      key: ValueKey((here.device, _locationChange)),
       host: this,
       call: widget.call,
       peer: here.device,
@@ -498,6 +528,17 @@ class _ConversationState extends State<_Conversation> {
   final _refreshIds = <String>{};
   bool get _online => host.device(peer)?['online'] == true;
   final _messages = <J>[];
+  bool _library = false, _newer = false;
+  String? _anchor;
+
+  @override
+  void initState() {
+    super.initState();
+    final request = host._nextLocation;
+    if (request != null && request.$1 == peer) _anchor = request.$2;
+    host._nextLocation = null;
+  }
+
   bool _loading = false,
       _ready = false,
       _older = false,
@@ -509,6 +550,7 @@ class _ConversationState extends State<_Conversation> {
 
   @override
   void dispose() {
+    if (_library) host._libraryActive = false;
     _clearSelection();
     _dismissReceiverOverlay();
     _input.dispose();
@@ -530,7 +572,9 @@ class _ConversationState extends State<_Conversation> {
   }
 
   void _check() {
-    if (ModalRoute.of(context)?.isCurrent != true ||
+    if (_library ||
+        _anchor != null && _ready ||
+        ModalRoute.of(context)?.isCurrent != true ||
         const {
           AppLifecycleState.paused,
           AppLifecycleState.hidden,
@@ -564,20 +608,38 @@ class _ConversationState extends State<_Conversation> {
       task['chat'] == true &&
       (task['outgoing'] == true ? task['to'] == peer : task['from'] == peer);
 
-  Future<void> _fetch({bool older = false}) async {
+  Future<void> _fetch({bool older = false, bool after = false}) async {
+    final anchor = _anchor;
+    if (anchor != null && _ready && !older && !after) return;
     if (_loading) {
-      if (!older) _again = true;
+      if (!older && !after) _again = true;
       return;
     }
     _loading = true;
     final unread = widget.latest?['unread'] as int? ?? 0;
     try {
-      final result = await widget.call('chatList', {
+      final locating = anchor != null && !older && !after;
+      final result = await widget.call(locating ? 'chatLocate' : 'chatList', {
         'device': peer,
+        if (locating) 'id': anchor,
         if (older) 'before': _messages.first['id'],
+        if (after) 'after': _messages.last['id'],
       });
       if (!mounted) return;
       final rows = List<J>.from(result['messages']);
+      if (locating || after) {
+        if (locating && (rows.isEmpty || rows.last['id'] != anchor)) {
+          throw const FormatException('原消息已删除或无法定位');
+        }
+        setState(() {
+          _ready = true;
+          _error = null;
+          if (locating) _older = result['older'] == true;
+          _newer = result['newer'] == true && rows.isNotEmpty;
+          _messages.addAll(rows);
+        });
+        return;
+      }
       // A retry or an attachment may be on an older, already loaded page.
       // Only refresh those pages while the corresponding rows can still change.
       final updates = <String, J>{};
@@ -672,8 +734,12 @@ class _ConversationState extends State<_Conversation> {
     if (result == null || result['count'] == 0) return;
     if (_input.text == text) _input.clear();
     if (text != null) _focus.requestFocus();
-    await _fetch();
-    if (mounted && _scroll.hasClients) _scroll.jumpTo(0);
+    if (_anchor != null) {
+      host._returnToLatest(peer);
+    } else {
+      await _fetch();
+      if (mounted && _scroll.hasClients) _scroll.jumpTo(0);
+    }
   }
 
   Future<void> _files() async {
@@ -810,8 +876,8 @@ class _ConversationState extends State<_Conversation> {
     await host.run('chatReveal', {'device': peer, 'id': m['id']});
   }
 
-  Future<void> _deleteRows(List<J> rows) async {
-    if (rows.isEmpty) return;
+  Future<bool> _deleteRows(List<J> rows) async {
+    if (rows.isEmpty) return false;
     final ids = rows.map((m) => m['id'] as String).toSet();
     final file = rows.any((m) => m['kind'] == 'file');
     final title = rows.length > 1
@@ -827,18 +893,23 @@ class _ConversationState extends State<_Conversation> {
     final note = file
         ? '将从本机删除$detail，清理不再使用的聊天附件并停止相关传输。其他会话、对方已收到的副本和另存文件会保留。'
         : '仅从本机删除$detail。对方已经收到的副本会保留。';
-    if (!await host.confirm(title, note) || !mounted) return;
+    if (!await host.confirm(title, note) || !mounted) return false;
     final result = await host.run('chatDelete', {
       'device': peer,
       if (ids.length == 1) 'id': ids.single else 'ids': ids.toList(),
     });
-    if (!mounted || result == null) return;
+    if (!mounted || result == null) return false;
     setState(() {
       _clearSelection();
       _messages.removeWhere((v) => ids.contains(v['id']));
       _refreshIds.removeAll(ids);
     });
-    await _fetch();
+    if (ids.contains(_anchor)) {
+      host._returnToLatest(peer);
+    } else {
+      await _fetch();
+    }
+    return true;
   }
 
   Future<void> _messageMenu(J m, Offset globalPosition) async {
@@ -909,7 +980,19 @@ class _ConversationState extends State<_Conversation> {
                       child: txt(when(m['at']), c: sub, size: 12),
                     ),
                     line,
-                    option(I.listChecks, '多选', 'select'),
+                    if (!_library) option(I.listChecks, '多选', 'select'),
+                    option(
+                      I.star,
+                      m['favorite'] == true ? '取消收藏' : '收藏',
+                      'favorite',
+                    ),
+                    if (file &&
+                        _canDragOut(m) &&
+                        host.me['platform'] == 'Android') ...[
+                      if (_isPhotoVideo(m)) option(I.images, '保存到相册', 'album'),
+                      option(I.download, '保存到下载目录', 'downloads'),
+                      option(I.share, '分享给其他应用', 'share'),
+                    ],
                     if (!file) option(I.copy, '复制消息', 'copy'),
                     if (_available(m)) option(I.forward, '转发', 'forward'),
                     if (file &&
@@ -929,6 +1012,10 @@ class _ConversationState extends State<_Conversation> {
     );
     if (!mounted) return;
     if (action == 'select') _beginSelection(m);
+    if (action == 'favorite') await _favorite(m);
+    if (action == 'album' || action == 'downloads' || action == 'share') {
+      await host._exportChat(m, action!);
+    }
     if (action == 'copy') await _copy(m['text']);
     if (action == 'forward') await _forward(m);
     if (action == 'reveal') await _reveal(m);
@@ -962,11 +1049,31 @@ class _ConversationState extends State<_Conversation> {
       'error' => '传输失败',
       _ => '文件',
     };
-    void open() => host.previewAttachment(peer, m['id']);
+    void open() => _openChatFile(m);
+    final media = canOpen && _isPhotoVideo(m);
+    final preview =
+        canOpen &&
+        thumbnailKind(m['name']) != null &&
+        chatFileType(m['name']) != 'code';
     final title = Row(
       children: [
-        FileArt(m, size: 44, progress: stats.active ? stats.fraction : null),
-        gap,
+        if (!media)
+          if (preview)
+            _ChatThumb(
+              host: host,
+              row: m,
+              size: 52,
+              progress: stats.active ? stats.fraction : null,
+            )
+          else
+            FileArt(
+              m,
+              size: 44,
+              progress: stats.active ? stats.fraction : null,
+            ),
+        if (media && stats.active)
+          FileArt(m, size: 32, progress: stats.fraction),
+        if (!media || stats.active) gap,
         Expanded(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -988,12 +1095,19 @@ class _ConversationState extends State<_Conversation> {
       _ => I.clock,
     };
     final card = Container(
-      width: 338,
+      width: media ? 288 : 338,
       padding: const EdgeInsets.fromLTRB(14, 14, 14, 9),
       decoration: box(color: mine ? pale : sheetTone, r: 14),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          if (media) ...[
+            AspectRatio(
+              aspectRatio: chatFileType(m['name']) == 'video' ? 16 / 9 : 1.42,
+              child: _ChatThumb(host: host, row: m, size: 260, inline: true),
+            ),
+            gap,
+          ],
           title,
           if (stats.active) ...[
             gap,
@@ -1038,6 +1152,7 @@ class _ConversationState extends State<_Conversation> {
                   small: _desktop,
                   c: blue,
                 ),
+              if (!_selecting && canOpen && !_desktop) _more(m),
               if (!_selecting && waiting && !busy) ...[
                 iconBtn(
                   I.x,
@@ -1203,6 +1318,16 @@ class _ConversationState extends State<_Conversation> {
             ),
           ),
         if (_selecting) _selectionRow(m, content) else content,
+        if (m['favorite'] == true)
+          Align(
+            alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
+            child: Icon(
+              I.star,
+              size: 14,
+              color: paperMode ? ink : blue,
+              semanticLabel: '已收藏',
+            ),
+          ),
         SizedBox(height: last ? 14 : 4),
       ],
     );
@@ -1210,7 +1335,18 @@ class _ConversationState extends State<_Conversation> {
 
   Widget _history() {
     if (_error != null && _messages.isEmpty) {
-      return Center(child: button(I.refreshCw, '重新加载消息', _fetch));
+      return Center(
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              txt(_error!, lines: 2, c: sub),
+              gap,
+              button(I.refreshCw, '重新加载消息', _fetch),
+            ],
+          ),
+        ),
+      );
     }
     if (!_ready) {
       return Center(
@@ -1238,6 +1374,42 @@ class _ConversationState extends State<_Conversation> {
     return LayoutBuilder(
       builder: (context, constraints) {
         final width = constraints.maxWidth;
+        final padding = EdgeInsets.symmetric(
+          horizontal: width > 600 ? 28 : 12,
+          vertical: 8,
+        );
+        Widget tile(int at) {
+          if (at < 0) {
+            return Center(
+              child: Hit(
+                Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: txt('查看更早消息', size: 12, c: blue),
+                ),
+                () => _fetch(older: true),
+              ),
+            );
+          }
+          final message = _messages[at];
+          final task = jobs[message['id']];
+          return _message(
+            task == null
+                ? message
+                : {
+                    ...message,
+                    'key': task['key'],
+                    'state': _isMoving(task) ? 'running' : task['state'],
+                    'done': task['done'],
+                    'total': task['total'],
+                    'speed': task['speed'],
+                  },
+            at > 0 ? _messages[at - 1] : null,
+            at + 1 < _messages.length ? _messages[at + 1] : null,
+            width,
+          );
+        }
+
+        if (_anchor != null) return _locatedHistory(tile, padding);
         return Stack(
           children: [
             NotificationListener<ScrollNotification>(
@@ -1249,46 +1421,12 @@ class _ConversationState extends State<_Conversation> {
               child: ListView.builder(
                 controller: _scroll,
                 reverse: true,
-                padding: EdgeInsets.symmetric(
-                  horizontal: width > 600 ? 28 : 12,
-                  vertical: 8,
-                ),
+                padding: padding,
                 keyboardDismissBehavior:
                     ScrollViewKeyboardDismissBehavior.onDrag,
                 itemCount: _messages.length + (_older ? 1 : 0),
-                itemBuilder: (context, index) {
-                  final at = _messages.length - 1 - index;
-                  if (at < 0) {
-                    return Center(
-                      child: Hit(
-                        Padding(
-                          padding: const EdgeInsets.all(14),
-                          child: txt('查看更早消息', size: 12, c: blue),
-                        ),
-                        () => _fetch(older: true),
-                      ),
-                    );
-                  }
-                  final message = _messages[at];
-                  final task = jobs[message['id']];
-                  return _message(
-                    task == null
-                        ? message
-                        : {
-                            ...message,
-                            'key': task['key'],
-                            'state': _isMoving(task)
-                                ? 'running'
-                                : task['state'],
-                            'done': task['done'],
-                            'total': task['total'],
-                            'speed': task['speed'],
-                          },
-                    at > 0 ? _messages[at - 1] : null,
-                    at + 1 < _messages.length ? _messages[at + 1] : null,
-                    width,
-                  );
-                },
+                itemBuilder: (context, index) =>
+                    tile(_messages.length - 1 - index),
               ),
             ),
             if (_jump)
@@ -1661,7 +1799,9 @@ class _ConversationState extends State<_Conversation> {
       child: Row(
         children: [
           if (!widget.split) iconBtn(I.chevronLeft, '返回', host.back),
-          if (!compact && width > 285) ...[host._avatar(d), gap],
+          // On a narrow screen keep the name and the distinguishing device
+          // suffix visible alongside the clipboard and library actions.
+          if (!compact && width >= 390) ...[host._avatar(d), gap],
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -1680,9 +1820,28 @@ class _ConversationState extends State<_Conversation> {
               ],
             ),
           ),
+          KeyedSubtree(
+            key: const ValueKey('chat-library-open'),
+            child: iconBtn(
+              I.folderOpen,
+              '聊天文件',
+              () => _toggleLibrary(true),
+              small: width < 390,
+            ),
+          ),
           if (!_local && online)
-            iconBtn(I.clipboard, '获取剪贴板', () => host._pullClipboard(peer)),
-          iconBtn(I.ellipsis, '会话选项', () => host._chatOptions(peer)),
+            iconBtn(
+              I.clipboard,
+              '获取剪贴板',
+              () => host._pullClipboard(peer),
+              small: width < 360,
+            ),
+          iconBtn(
+            I.ellipsis,
+            '会话选项',
+            () => host._chatOptions(peer),
+            small: width < 360,
+          ),
         ],
       ),
     );
@@ -1693,6 +1852,7 @@ class _ConversationState extends State<_Conversation> {
     builder: (context, constraints) {
       final d = host.device(peer);
       if (d == null) return const SizedBox.shrink();
+      if (_library) return _libraryPanel();
       final compact = constraints.maxHeight < 360;
       final width = constraints.maxWidth;
       return PopScope(
@@ -1707,6 +1867,7 @@ class _ConversationState extends State<_Conversation> {
                 else
                   _heading(d, compact, width),
                 line,
+                if (_anchor != null && !_selecting) _locationBar(),
               ],
               Expanded(child: SizedBox.expand(child: _history())),
               if (_selecting)

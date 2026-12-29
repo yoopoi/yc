@@ -65,14 +65,9 @@ class _MessengerState extends _Workspace {
       }
       return true;
     }
-    if (event.logicalKey == LogicalKeyboardKey.keyF &&
-        _commandPressed &&
-        (wide || here.device.isEmpty)) {
-      searchFocus.requestFocus();
-      search.selection = TextSelection(
-        baseOffset: 0,
-        extentOffset: search.text.length,
-      );
+    if (event.logicalKey == LogicalKeyboardKey.keyF && _commandPressed) {
+      if (_libraryActive) return false;
+      _globalSearch();
       return true;
     }
     if (event.logicalKey == LogicalKeyboardKey.f5) {
@@ -91,7 +86,10 @@ class _MessengerState extends _Workspace {
       here = (page: 'chat', device: me['id'] as String, path: '');
     }
     return PopScope(
-      canPop: (wide || here.device.isEmpty) && query.isEmpty,
+      canPop:
+          (wide || here.device.isEmpty) &&
+          query.isEmpty &&
+          _cancelMessageSelection == null,
       onPopInvokedWithResult: (popped, _) {
         if (!popped) back();
       },
@@ -197,7 +195,7 @@ extension _MessengerActions on _Workspace {
             ),
           ],
           gap,
-          Center(child: txt('硬传   0.3.8', size: 12, c: sub)),
+          Center(child: txt('硬传   0.4.0', size: 12, c: sub)),
         ],
       ),
       watchDevices: true,

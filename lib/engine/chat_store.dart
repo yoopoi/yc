@@ -1,11 +1,16 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
+import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart';
 
+import '../chat_types.dart';
 import 'mesh.dart' show validId;
 import 'storage.dart' show Json, checkSyncEntry, checkedName;
+
+part 'chat_search.dart';
 
 /// Private message history. The sequence is local insertion order, independent
 /// of clock skew on the peer. A retransmission never moves the original row.
@@ -22,15 +27,7 @@ class ChatStore {
     if (_connection != null) return;
     final file = p.join(root.path, 'messages.sqlite');
     // A redirected database or journal could put private history in a share.
-    if (FileSystemEntity.isLinkSync(root.path) ||
-        const [
-          '',
-          '-wal',
-          '-shm',
-          '-journal',
-        ].any((suffix) => FileSystemEntity.isLinkSync(file + suffix))) {
-      throw const FileSystemException('聊天存储不允许使用链接');
-    }
+    _checkChatDatabase(file);
     _base = root.resolveSymbolicLinksSync();
     final db = sqlite3.open(file);
     try {
@@ -85,6 +82,7 @@ class ChatStore {
         END;
       ''');
       _connection = db;
+      _initializeSearch();
       await _cleanAttachments(db);
     } catch (_) {
       _connection = null;
@@ -110,6 +108,8 @@ class ChatStore {
     'read',
     'seq',
     'unread',
+    'favorite',
+    'lastUsed',
   };
 
   static String _body(Json message) =>
@@ -124,6 +124,8 @@ class ChatStore {
     'kind': row['kind'],
     'state': row['state'],
     'read': row['is_read'] == 1,
+    if (row['favorite'] == 1) 'favorite': true,
+    'lastUsed': ?row['last_used'],
   };
 
   void put(Json message) {
@@ -358,21 +360,29 @@ class ChatStore {
     return [for (final row in rows) row['id'] as String];
   }
 
-  List<Json> list(String peer, {int limit = 100, String? before}) {
+  List<Json> list(
+    String peer, {
+    int limit = 100,
+    String? before,
+    String? after,
+  }) {
     if (limit <= 0) return [];
+    if (before != null && after != null) throw const FormatException('分页位置无效');
     final rows = _db.select(
       '''
       SELECT * FROM messages WHERE peer=?
       ${before == null ? '' : 'AND seq < (SELECT seq FROM messages WHERE peer=? AND id=?)'}
-      ORDER BY seq DESC LIMIT ?
+      ${after == null ? '' : 'AND seq > (SELECT seq FROM messages WHERE peer=? AND id=?)'}
+      ORDER BY seq ${after == null ? 'DESC' : 'ASC'} LIMIT ?
     ''',
       [
         peer,
         if (before != null) ...[peer, before],
+        if (after != null) ...[peer, after],
         limit,
       ],
     );
-    return rows.reversed.map(_message).toList();
+    return (after == null ? rows.reversed : rows).map(_message).toList();
   }
 
   /// Dispatch reads a single row by index, even when another conversation

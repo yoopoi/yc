@@ -64,6 +64,27 @@ Future<Json> _officeImage(String absolute, String kind) => Isolate.run(() {
 });
 
 extension _Thumbnails on Desk {
+  // Share decoder capacity between chat cards, file listings and peer
+  // requests. Hand a slot straight to a waiting caller to avoid oversubscription.
+  Future<T> _decodeCover<T>(Future<T> Function() decode) async {
+    if (_decoding >= 2) {
+      final ready = Completer<void>();
+      _decodeWaiters.add(ready);
+      await ready.future;
+    } else {
+      _decoding++;
+    }
+    try {
+      return await decode();
+    } finally {
+      if (_decodeWaiters.isEmpty) {
+        _decoding--;
+      } else {
+        _decodeWaiters.removeAt(0).complete();
+      }
+    }
+  }
+
   Future<Json> _thumbnail(String device, Json args) async {
     if (!active || _stopping) return {};
     if (device != id && !trusted.containsKey(device)) {
@@ -144,29 +165,15 @@ extension _Thumbnails on Desk {
       if (absolute != null) {
         // Limit expensive decoding independently from transfers and network
         // waits. Two devices browsing one another must not starve each other.
-        if (_decoding >= 2) {
-          final ready = Completer<void>();
-          _decodeWaiters.add(ready);
-          await ready.future;
-        }
-        _decoding++;
-        try {
+        final local = absolute;
+        result = await _decodeCover<Json>(() async {
           check();
-          if (absolute != await source.resolve(path)) return {};
-          if (officeKind(kind)) {
-            result = await _officeImage(absolute, kind);
-          } else {
-            result = {
-              'data': await native('thumbnail', {
-                'path': absolute,
-                'size': 192,
-              }),
-            };
-          }
-        } finally {
-          _decoding--;
-          if (_decodeWaiters.isNotEmpty) _decodeWaiters.removeAt(0).complete();
-        }
+          if (local != await source.resolve(path)) return {};
+          if (officeKind(kind)) return _officeImage(local, kind);
+          return {
+            'data': await native('thumbnail', {'path': local, 'size': 192}),
+          };
+        });
         if (!same(await FileStat.stat(absolute)) ||
             absolute != await source.resolve(path)) {
           return {};

@@ -2,8 +2,14 @@ part of '../main.dart';
 
 class _Cover {
   _Cover(J result)
-    : image = result['data'] is String ? base64Decode(result['data']) : null,
+    : image = switch (result['bytes'] ?? result['data']) {
+        Uint8List data => data,
+        String data => base64Decode(data),
+        _ => null,
+      },
+      durationMs = result['durationMs'] as int?,
       lines = List<String>.from(result['lines'] ?? const []);
+  final int? durationMs;
   final Uint8List? image;
   final List<String> lines;
   int get weight => image?.length ?? 1024;
@@ -69,11 +75,15 @@ class _ThumbnailQueue {
   }
 
   Future<_Cover?> _fetch(_Thumbnail w, int generation) async {
-    final result = await w.call('thumbnail', w.request);
+    final result = await w.call(w.operation, w.request);
     try {
       if (result.isEmpty || generation != _generation) return null;
       final cover = _Cover(result);
-      if (cover.image == null && cover.lines.isEmpty) return null;
+      if (cover.image == null &&
+          cover.lines.isEmpty &&
+          cover.durationMs == null) {
+        return null;
+      }
       _recent[w.key!] = cover;
       _bytes += cover.weight;
       while (_recent.length > 96 || _bytes > 8 << 20) {
@@ -95,12 +105,16 @@ class _Thumbnail extends StatefulWidget {
     required this.queue,
     required this.kind,
     required this.fallback,
+    this.operation = 'thumbnail',
+    this.chatBuilder,
   });
   final Call call;
   final J request;
   final _ThumbnailQueue queue;
   final String kind;
   final FileArt fallback;
+  final String operation;
+  final Widget Function(_Cover?)? chatBuilder;
   @override
   State<_Thumbnail> createState() => _ThumbnailState();
 }
@@ -147,6 +161,7 @@ class _ThumbnailState extends State<_Thumbnail> {
   Widget build(BuildContext context) {
     final art = widget.fallback;
     final cover = _cover;
+    if (widget.chatBuilder != null) return widget.chatBuilder!(cover);
     if (cover == null) return art;
     final kind = widget.kind;
     final size = art.size;
